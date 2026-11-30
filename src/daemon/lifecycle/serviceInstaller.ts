@@ -1,15 +1,13 @@
 /**
- * Platform-specific system service installer for the Pinggy daemon.
- * Supports: systemd (Linux), launchd (macOS), Task Scheduler (Windows).
+ * The boot entry that starts the Pinggy daemon when this computer starts: systemd (Linux), launchd (macOS),
+ * Task Scheduler (Windows). `pinggy autostart` (`src/devices/autostart.ts`) writes and removes it.
  */
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { execSync, execFileSync, StdioOptions } from "node:child_process";
 import { logger } from "../../logger.js";
-import CLIPrinter from "../../utils/printer.js";
 import { errorMessage } from "../../utils/util.js";
-import { isDaemonRunning, stopDaemon } from "./daemonManager.js";
 import { detectInstallKind, installCommandFor, InstallKind, NPM_UNINSTALL_COMMAND } from "../../update/installKind.js";
 import {
     SERVICE_LABEL, SYSTEMD_SERVICE_NAME, installerBinaryPath, launchdPlistPath, systemdServicePath,
@@ -17,13 +15,16 @@ import {
 
 export { installerBinaryPath } from "./servicePaths.js";
 
-// Install location check.
-// The service stores the full path of the binary. A binary the user later moves or
-// deletes leaves a service that fails at login with no message. The install scripts
-// put the binary in 1 fixed place and update it there, so only that binary may
-// install the service.
+export const AUTOSTART_ON_COMMAND = "pinggy autostart on";
+export const AUTOSTART_OFF_COMMAND = "pinggy autostart off";
 
-/** Set to 1 to install the service from any location, for development and CI. */
+// Install location check.
+// The boot entry stores the full path of the binary. A binary the user later moves or
+// deletes leaves an entry that fails at login with no message. The install scripts
+// put the binary in 1 fixed place and update it there, so only that binary may
+// write the entry.
+
+/** Set to 1 to write the boot entry from any location, for development and CI. */
 const SERVICE_ANY_LOCATION_ENV = "PINGGY_SERVICE_ANY_LOCATION";
 
 export interface ServiceInstallContext {
@@ -32,6 +33,12 @@ export interface ServiceInstallContext {
     execPath: string;
     home: string;
     env: NodeJS.ProcessEnv;
+}
+
+export function machineServiceInstallContext(): ServiceInstallContext {
+    return {
+        platform: os.platform(), isPkg: "pkg" in process, execPath: process.execPath, home: os.homedir(), env: process.env,
+    };
 }
 
 function realPath(p: string): string {
@@ -43,8 +50,8 @@ function realPath(p: string): string {
 }
 
 /**
- * The path the service entry stores. An installed binary goes through the link, so the entry survives an update. A
- * versioned path would pin the service to 1 file that a later prune deletes.
+ * The path the boot entry stores. An installed binary goes through the link, so the entry survives an update. A
+ * versioned path would pin the entry to 1 file that a later prune deletes.
  */
 export function serviceProgramPath(ctx: ServiceInstallContext): string {
     if (ctx.platform === "win32") return ctx.execPath;
@@ -70,21 +77,21 @@ function isInstallerBinary(ctx: ServiceInstallContext): boolean {
 
 function installerFix(platform: NodeJS.Platform): string {
     return [
-        "pinggy can only run as a service when it is installed with the Pinggy installer.",
+        "Autostart works only for pinggy installed with the Pinggy installer.",
         "Install it, then run this command again:",
         `  ${installCommandFor(platform)}`,
-        "  pinggy daemon service-install",
+        `  ${AUTOSTART_ON_COMMAND}`,
     ].join("\n");
 }
 
 // The installer updates an npm copy with npm and installs no binary, so the npm copy goes first.
 function npmInstallerFix(platform: NodeJS.Platform): string {
     return [
-        "The npm version of pinggy cannot run as a service.",
+        "The npm version of pinggy cannot turn on autostart.",
         "Remove it, install pinggy with the Pinggy installer, then run this command again:",
         `  ${NPM_UNINSTALL_COMMAND}`,
         `  ${installCommandFor(platform)}`,
-        "  pinggy daemon service-install",
+        `  ${AUTOSTART_ON_COMMAND}`,
     ].join("\n");
 }
 
@@ -92,11 +99,11 @@ function npmInstallerFix(platform: NodeJS.Platform): string {
 function installedCopyFix(installedPath: string): string {
     return [
         "This pinggy is not the installed one. Run this command with the installed copy:",
-        `  ${installedPath} daemon service-install`,
+        `  ${installedPath} autostart on`,
     ].join("\n");
 }
 
-/** The message that refuses service-install, or null when the install may go ahead. */
+/** The message that refuses to write the boot entry, or null when it may go ahead. */
 export function serviceInstallRefusal(
     ctx: ServiceInstallContext,
     fileExists: (filePath: string) => boolean = fs.existsSync,
@@ -108,21 +115,6 @@ export function serviceInstallRefusal(
     return installerFix(ctx.platform);
 }
 
-// Messages. The service tools print their own lines, so their output stays hidden and
-// pinggy prints 1 line.
-
-function printInstalled(): void {
-    CLIPrinter.success("pinggy now starts automatically when this computer starts.");
-}
-
-function printUninstalled(): void {
-    CLIPrinter.success("pinggy no longer starts automatically when this computer starts.");
-}
-
-function printNotInstalled(): void {
-    CLIPrinter.print("pinggy is not set to start automatically.");
-}
-
 /** Hides the command's output. On failure, the thrown error carries its stderr. */
 const QUIET: { stdio: StdioOptions } = { stdio: ["ignore", "ignore", "pipe"] };
 
@@ -132,13 +124,76 @@ function toolError(err: unknown): string {
     return stderr ? stderr.replace(/^ERROR:\s*/i, "") : errorMessage(err);
 }
 
+// Reading the boot entry
+
+export interface BootEntryReading {
+    present: boolean;
+    /** The program the entry runs. Null with no entry, or with one this version cannot read. */
+    program: string | null;
+}
+
+const NO_BOOT_ENTRY: BootEntryReading = { present: false, program: null };
+
+function unescapeXml(value: string): string {
+    return value
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, "\"")
+        .replace(/&amp;/g, "&");
+}
+
+/** The program in a systemd unit, a launchd plist or a Task Scheduler task, as this file writes them. */
+export function bootEntryProgram(platform: NodeJS.Platform, text: string): string | null {
+    let match: RegExpExecArray | null = null;
+    if (platform === "linux") {
+        match = /^ExecStart=(.+) --_daemon-child\s*$/m.exec(text);
+    } else if (platform === "darwin") {
+        match = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]+)<\/string>/.exec(text);
+    } else if (platform === "win32") {
+        match = /<Command>([^<]+)<\/Command>/.exec(text);
+    }
+    return match ? unescapeXml(match[1].trim()) : null;
+}
+
+/** Windows compares paths without case. */
+export function sameProgram(platform: NodeJS.Platform, left: string, right: string): boolean {
+    return platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export function readBootEntry(platform: NodeJS.Platform = os.platform()): BootEntryReading {
+    if (platform === "win32") {
+        return readWindowsTask();
+    }
+    const entryPath = platform === "linux" ? getSystemdServicePath()
+        : platform === "darwin" ? getLaunchdPlistPath()
+            : null;
+    if (!entryPath || !fs.existsSync(entryPath)) {
+        return NO_BOOT_ENTRY;
+    }
+    let text = "";
+    try {
+        text = fs.readFileSync(entryPath, "utf-8");
+    } catch (err) {
+        logger.debug("Could not read the boot entry", { entryPath, error: errorMessage(err) });
+    }
+    return { present: true, program: bootEntryProgram(platform, text) };
+}
+
+/**
+ * True when the boot entry starts pinggy before anyone signs in. Only a Linux user service with lingering does. A
+ * launchd agent and the Windows task start at sign-in.
+ */
+export function startsBeforeSignIn(platform: NodeJS.Platform = os.platform()): boolean {
+    return platform === "linux" && lingerEnabled(os.userInfo().username);
+}
+
 // Linux: systemd user service
 
 function getSystemdServicePath(): string {
     return systemdServicePath(os.homedir());
 }
 
-function generateSystemdUnit(program: string): string {
+export function generateSystemdUnit(program: string): string {
     // Use --_daemon-child directly so systemd manages the long-running process.
     // Type=simple: systemd tracks the ExecStart process itself (no forking).
     const execStart = `${program} --_daemon-child`;
@@ -167,10 +222,10 @@ function installSystemd(program: string): void {
 
     execSync("systemctl --user daemon-reload", QUIET);
     execSync(`systemctl --user enable ${SYSTEMD_SERVICE_NAME}`, QUIET);
-    // A daemon that already runs keeps daemon.lock, so the service's daemon exits 0.
+    // start leaves a running unit alone. A daemon that already runs outside systemd keeps daemon.lock, so the
+    // service's daemon exits 0.
     execSync(`systemctl --user start ${SYSTEMD_SERVICE_NAME}`, QUIET);
     logger.info("systemd user service installed", { servicePath });
-    printInstalled();
     enableLinger(os.userInfo().username);
 }
 
@@ -188,8 +243,8 @@ function lingerEnabled(username: string): boolean {
 
 /**
  * A systemd user service starts at sign-in. Lingering starts it at boot, with nobody signed in. Lingering belongs to
- * the user, not to pinggy, so uninstall leaves it on. --no-ask-password: a system that wants an admin password fails
- * here with no prompt, and the user gets the command to run.
+ * the user, not to pinggy, so `off` leaves it on. --no-ask-password: a system that wants an admin password fails
+ * here with no prompt. `startsBeforeSignIn()` then reads false, and the caller prints the command.
  */
 function enableLinger(username: string): void {
     if (lingerEnabled(username)) return;
@@ -198,25 +253,24 @@ function enableLinger(username: string): void {
         logger.info("systemd lingering enabled", { username });
     } catch (err) {
         logger.warn("loginctl enable-linger failed", { error: errorMessage(err) });
-        CLIPrinter.print(`pinggy starts when ${username} signs in. To start it before anyone signs in, run: loginctl enable-linger ${username}`);
     }
 }
 
-function uninstallSystemd(): void {
+/** No `stop`: the running daemon keeps the device online until the next restart. */
+function removeSystemd(): void {
     const servicePath = getSystemdServicePath();
     try {
-        execSync(`systemctl --user stop ${SYSTEMD_SERVICE_NAME} 2>/dev/null || true`);
-        execSync(`systemctl --user disable ${SYSTEMD_SERVICE_NAME} 2>/dev/null || true`);
-    } catch { /* ignore */ }
-
-    if (fs.existsSync(servicePath)) {
-        fs.unlinkSync(servicePath);
-        execSync("systemctl --user daemon-reload", QUIET);
-        logger.info("systemd user service removed", { servicePath });
-        printUninstalled();
-    } else {
-        printNotInstalled();
+        execSync(`systemctl --user disable ${SYSTEMD_SERVICE_NAME}`, QUIET);
+    } catch (err) {
+        logger.debug("systemctl disable failed", { error: toolError(err) });
     }
+    fs.rmSync(servicePath, { force: true });
+    try {
+        execSync("systemctl --user daemon-reload", QUIET);
+    } catch (err) {
+        logger.debug("systemctl daemon-reload failed", { error: toolError(err) });
+    }
+    logger.info("systemd user service removed", { servicePath });
 }
 
 // macOS: launchd LaunchAgent
@@ -225,7 +279,7 @@ function getLaunchdPlistPath(): string {
     return launchdPlistPath(os.homedir());
 }
 
-function generateLaunchdPlist(program: string): string {
+export function generateLaunchdPlist(program: string): string {
     // Use --_daemon-child directly so launchd manages the long-running process
     const allArgs = [program, "--_daemon-child"];
     const programArgs = allArgs.map((p) => `      <string>${p}</string>`).join("\n");
@@ -250,6 +304,24 @@ ${programArgs}
 `;
 }
 
+function launchdUid(): number {
+    return process.getuid?.() ?? 501;
+}
+
+/** True while launchd holds the job. `off` leaves it loaded until sign-out. */
+function launchdJobLoaded(uid: number): boolean {
+    try {
+        execFileSync("launchctl", ["print", `gui/${uid}/${SERVICE_LABEL}`], QUIET);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Never `bootout`: it stops the job's daemon, and the device with it. A job still loaded after an `off` takes the new
+ * plist at the next sign-in. `kickstart` without -k starts it now only when it does not run.
+ */
 function installLaunchd(program: string): void {
     const plistPath = getLaunchdPlistPath();
     const dir = path.dirname(plistPath);
@@ -257,51 +329,38 @@ function installLaunchd(program: string): void {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(plistPath, generateLaunchdPlist(program), "utf-8");
 
-    const uid = process.getuid?.() ?? 501;
-
-    // Remove any existing registration first (re-install case)
-    try {
-        execSync(`launchctl bootout gui/${uid}/${SERVICE_LABEL} 2>/dev/null || true`);
-    } catch { /* not registered yet — fine */ }
-
-    // A daemon that already runs keeps daemon.lock, so the service's daemon exits 0.
-    loadLaunchdPlist(uid, plistPath);
-
+    const uid = launchdUid();
+    if (launchdJobLoaded(uid)) {
+        try {
+            execFileSync("launchctl", ["kickstart", `gui/${uid}/${SERVICE_LABEL}`], QUIET);
+        } catch (err) {
+            logger.debug("launchctl kickstart failed", { error: toolError(err) });
+        }
+    } else {
+        // A daemon that already runs keeps daemon.lock, so the job's daemon exits 0.
+        loadLaunchdPlist(uid, plistPath);
+    }
     logger.info("launchd agent installed", { plistPath });
-    printInstalled();
 }
 
 function loadLaunchdPlist(uid: number, plistPath: string): void {
     try {
         // Modern macOS: bootstrap into the user domain
-        execSync(`launchctl bootstrap gui/${uid} ${plistPath}`);
+        execFileSync("launchctl", ["bootstrap", `gui/${uid}`, plistPath], QUIET);
     } catch {
-        try {
-            // Fallback for older macOS
-            execSync(`launchctl load -w ${plistPath}`);
-        } catch { /* may already be loaded */ }
+        // Fallback for older macOS
+        execFileSync("launchctl", ["load", "-w", plistPath], QUIET);
     }
 }
 
-function uninstallLaunchd(): void {
+/**
+ * No `bootout`: it would stop the daemon, and the device with it. launchd keeps the job loaded until sign-out, and
+ * the next sign-in finds no plist.
+ */
+function removeLaunchd(): void {
     const plistPath = getLaunchdPlistPath();
-    const uid = process.getuid?.() ?? 501;
-
-    try {
-        execSync(`launchctl bootout gui/${uid}/${SERVICE_LABEL} 2>/dev/null || true`);
-    } catch {
-        try {
-            execSync(`launchctl unload ${plistPath} 2>/dev/null || true`);
-        } catch { /* ignore */ }
-    }
-
-    if (fs.existsSync(plistPath)) {
-        fs.unlinkSync(plistPath);
-        logger.info("launchd agent removed", { plistPath });
-        printUninstalled();
-    } else {
-        printNotInstalled();
-    }
+    fs.rmSync(plistPath, { force: true });
+    logger.info("launchd agent removed", { plistPath });
 }
 
 // Windows: Task Scheduler runs `pinggy daemon start` at login (no admin required).
@@ -372,7 +431,7 @@ function createWindowsTask(program: string): void {
 
     // Task Scheduler XML must be UTF-16 LE with BOM
     const tmpPath = path.join(os.tmpdir(), `${WINDOWS_TASK_NAME}.xml`);
-    fs.writeFileSync(tmpPath, "\ufeff" + xml, "utf16le");
+    fs.writeFileSync(tmpPath, "﻿" + xml, "utf16le");
 
     try {
         execFileSync("schtasks", ["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", tmpPath, "/F"], QUIET);
@@ -388,6 +447,18 @@ function windowsTaskExists(): boolean {
         return true;
     } catch {
         return false;
+    }
+}
+
+/** `schtasks /Query /XML` prints the task as it was registered, and fails when there is none. */
+function readWindowsTask(): BootEntryReading {
+    try {
+        const xml = execFileSync("schtasks", ["/Query", "/TN", WINDOWS_TASK_NAME, "/XML"], {
+            encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+        });
+        return { present: true, program: bootEntryProgram("win32", xml) };
+    } catch {
+        return NO_BOOT_ENTRY;
     }
 }
 
@@ -421,33 +492,19 @@ function installWindows(program: string): void {
         // Start the task now, not only at the next login
         execFileSync("schtasks", ["/Run", "/TN", WINDOWS_TASK_NAME], QUIET);
     } catch (err) {
-        CLIPrinter.error(windowsTaskError("set pinggy to start automatically", "change it", err));
-        process.exit(1);
+        throw new Error(windowsTaskError("turn on autostart", "change it", err));
     }
     logger.info("Scheduled task installed", { task: WINDOWS_TASK_NAME });
-    printInstalled();
 }
 
-async function uninstallWindows(): Promise<void> {
-    if (!windowsTaskExists()) {
-        printNotInstalled();
-        return;
-    }
-    // Delete the task before the daemon stops, so a failed delete leaves the tunnels running.
+/** No daemon stop: the running daemon keeps the device online until the next restart. */
+function removeWindows(): void {
     try {
         execFileSync("schtasks", ["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"], QUIET);
     } catch (err) {
-        CLIPrinter.error(windowsTaskError("stop pinggy from starting automatically", "turn it off", err));
-        process.exit(1);
+        throw new Error(windowsTaskError("turn off autostart", "turn it off", err));
     }
     logger.info("Scheduled task removed", { task: WINDOWS_TASK_NAME });
-
-    // The task exits once the daemon is up, so stop the daemon over IPC.
-    if (isDaemonRunning()) {
-        const result = await stopDaemon();
-        if (!result.ok) console.log(`Could not stop the daemon: ${result.error}`);
-    }
-    printUninstalled();
 }
 
 // Public API
@@ -500,49 +557,46 @@ export function serviceRestartInstruction(
     return null;
 }
 
-export function installService(): void {
-    const platform = os.platform();
-    const context: ServiceInstallContext = {
-        platform, isPkg: "pkg" in process, execPath: process.execPath, home: os.homedir(), env: process.env,
-    };
-
-    const refusal = serviceInstallRefusal(context);
-    if (refusal) {
-        console.error(refusal);
-        process.exit(1);
+/**
+ * Writes the boot entry and starts it now. Nothing that runs stops or restarts. The caller checks
+ * `serviceInstallRefusal()` first.
+ *
+ * @throws Error with the message to print
+ */
+export function installBootEntry(program: string, platform: NodeJS.Platform = os.platform()): void {
+    if (platform === "win32") {
+        // Its error is already written for the user.
+        installWindows(program);
+        return;
     }
-    const program = serviceProgramPath(context);
-
-    switch (platform) {
-        case "linux":
-            installSystemd(program);
-            break;
-        case "darwin":
-            installLaunchd(program);
-            break;
-        case "win32":
-            installWindows(program);
-            break;
-        default:
-            console.error(`Unsupported platform: ${platform}`);
-            process.exit(1);
+    if (platform !== "linux" && platform !== "darwin") {
+        throw new Error(`Autostart is not supported on ${platform}.`);
+    }
+    try {
+        if (platform === "linux") installSystemd(program);
+        else installLaunchd(program);
+    } catch (err) {
+        throw new Error(`Could not turn on autostart: ${toolError(err)}`);
     }
 }
 
-export async function uninstallService(): Promise<void> {
-    const platform = os.platform();
-    switch (platform) {
-        case "linux":
-            uninstallSystemd();
-            break;
-        case "darwin":
-            uninstallLaunchd();
-            break;
-        case "win32":
-            await uninstallWindows();
-            break;
-        default:
-            console.error(`Unsupported platform: ${platform}`);
-            process.exit(1);
+/**
+ * Removes the boot entry. The daemon that runs keeps running.
+ *
+ * @throws Error with the message to print
+ */
+export function removeBootEntry(platform: NodeJS.Platform = os.platform()): void {
+    if (platform === "win32") {
+        removeWindows();
+        return;
+    }
+    if (platform !== "linux" && platform !== "darwin") {
+        throw new Error(`Autostart is not supported on ${platform}.`);
+    }
+    try {
+        if (platform === "linux") removeSystemd();
+        else removeLaunchd();
+    } catch (err) {
+        throw new Error(`Could not turn off autostart: ${toolError(err)}`);
     }
 }

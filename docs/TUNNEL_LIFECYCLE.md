@@ -126,7 +126,7 @@ flowchart TD
 
     %% Service mode entry (optional)
     Mode -.-> D["Work in progress"]
-    D -.->|"daemon service-install /<br/>service-uninstall"| Svc["service installer<br/>systemd / launchd / Task Scheduler"]
+    D -.->|"autostart on /<br/>off"| Svc["service installer<br/>systemd / launchd / Task Scheduler"]
     Svc -.-> Sys([OS spawns daemon-child<br/>at boot])
     Sys -. "same path" .-> DCBoot
 

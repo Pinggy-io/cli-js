@@ -7,6 +7,7 @@ import { DeviceIdentity } from '../devices/deviceIdentity.js';
 import { DaemonHost, DeviceAgentState, DeviceAgentStatus, IPC_VERSION } from '../daemon/ipc/ipcRoutes.js';
 import { EXIT_FAILED, EXIT_OK } from '../devices/login/deviceLogin.js';
 import { plain } from './helpers/fakeDashboard.js';
+import { FakeBootEntryOptions, fakeBootEntry } from './helpers/fakeBootEntry.js';
 
 /**
  * `pinggy device remove`: it says which device this is and whether it is connected, asks, and only a yes
@@ -32,6 +33,7 @@ function harness(options: {
     foreground?: ForegroundAgentRecord | null;
     interactive?: boolean;
     answer?: string;
+    bootEntry?: FakeBootEntryOptions;
 } = {}) {
     const calls: string[] = [];
     const printed: string[] = [];
@@ -74,6 +76,7 @@ function harness(options: {
             print: (message) => { printed.push(message); },
             printError: (message) => { printed.push(`error: ${message}`); },
         },
+        bootEntry: fakeBootEntry(options.bootEntry, calls),
         clearIdentity: () => {
             calls.push('delete device.json');
             return true;
@@ -161,5 +164,45 @@ describe('device remove', () => {
         expect(cli.printed).toEqual(['This machine is not enrolled.']);
         expect(cli.asked).toEqual([]);
         expect(cli.calls).toEqual([]);
+    });
+
+    // With no device left, the boot entry would start the daemon at every boot for nothing.
+    test('says autostart goes too, then removes the boot entry after the credential', async () => {
+        const cli = harness({ answer: 'y', bootEntry: { present: true } });
+
+        expect(await runDeviceRemove({ skipConfirmation: false }, cli.dependencies)).toBe(EXIT_OK);
+
+        expect(cli.printed).toContain('Removing it also turns off autostart.');
+        expect(cli.calls).toEqual(['forget saved agent', 'delete device.json', 'remove boot entry']);
+        expect(cli.printed).toContain('Autostart is off.');
+    });
+
+    test('the answer no keeps the boot entry', async () => {
+        const cli = harness({ answer: 'n', bootEntry: { present: true } });
+
+        expect(await runDeviceRemove({ skipConfirmation: false }, cli.dependencies)).toBe(EXIT_OK);
+
+        expect(cli.calls).toEqual([]);
+    });
+
+    test('a boot entry that cannot be removed fails the command, after the credential is gone', async () => {
+        const cli = harness({
+            answer: 'y',
+            bootEntry: { present: true, removeError: 'Could not turn off autostart: Access is denied.' },
+        });
+
+        expect(await runDeviceRemove({ skipConfirmation: false }, cli.dependencies)).toBe(EXIT_FAILED);
+
+        expect(cli.calls).toEqual(['forget saved agent', 'delete device.json', 'remove boot entry']);
+        expect(cli.printed).toContain('error: Could not turn off autostart: Access is denied.');
+    });
+
+    test('no boot entry: removes nothing more and says nothing about autostart', async () => {
+        const cli = harness({ answer: 'y' });
+
+        await runDeviceRemove({ skipConfirmation: false }, cli.dependencies);
+
+        expect(cli.calls).not.toContain('remove boot entry');
+        expect(cli.printed.join('\n')).not.toContain('autostart');
     });
 });

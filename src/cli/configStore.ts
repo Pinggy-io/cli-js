@@ -70,6 +70,7 @@ export const Subcommand = {
     Restart:     "restart",
     Device:      "device",
     Update:      "update",
+    Autostart:   "autostart",
     // The old spelling, refused with a hint. As a subcommand it never reaches tunnel mode, where `--token` is the
     // tunnel token and a device token would go to the tunnel server.
     Devices:     "devices",

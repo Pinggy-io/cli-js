@@ -1,12 +1,13 @@
 /**
- * `pinggy device` - run this machine as a Pinggy device.
+ * `pinggy device` - run this machine as a Pinggy device. `pinggy autostart` - bring it online each time this
+ * computer starts.
  */
 import pico from "picocolors";
 import { cliOptions } from "../../options.js";
 import { parseCliArgs } from "../../../utils/parseArgs.js";
 import { configureLogger } from "../../../logger.js";
 import CLIPrinter from "../../../utils/printer.js";
-import { printDeviceHelp } from "../../../utils/helpMessages.js";
+import { printAutostartHelp, printDeviceHelp } from "../../../utils/helpMessages.js";
 import { runDeviceAgent } from "../../../devices/deviceAgent.js";
 import { DeviceIdentity, maskToken } from "../../../devices/deviceIdentity.js";
 import {
@@ -23,6 +24,11 @@ import {
     parseFilesFlag, settleFileAccess,
 } from "../../../devices/fileAccess.js";
 import { isCtrlCAtPrompt } from "../../../devices/login/prompts.js";
+import {
+    AutostartDependencies, AutostartVerb, BootEntryDependencies, describeAutostartRow, isAutostartOn,
+    machineAutostartDependencies,
+    machineBootEntryDependencies, runAutostartOff, runAutostartOn, runAutostartStatus,
+} from "../../../devices/autostart.js";
 
 const DeviceVerb = {
     Login: "login",
@@ -92,10 +98,12 @@ interface ConnectRequest {
  * @param background how `login`, `connect`, `start`, `stop`, `status` and `remove` reach the daemon's agent. A test
  *                   passes a fake.
  * @param fileAccess how `connect` and `start` ask the file access question and save the answer. A test passes a fake.
+ * @param bootEntry how `status` and `remove` read and change the boot entry. A test passes a fake.
  */
 export async function handleDevice(args: string[],
                                    background: BackgroundAgentDependencies = machineBackgroundAgentDependencies(),
-                                   fileAccess: FileAccessDependencies = machineFileAccessDependencies()):
+                                   fileAccess: FileAccessDependencies = machineFileAccessDependencies(),
+                                   bootEntry: BootEntryDependencies = machineBootEntryDependencies()):
     Promise<void> {
     // First, for every verb: login runs the same agent, and its shells copy the environment too. So does a
     // daemon that login or connect starts.
@@ -146,12 +154,12 @@ export async function handleDevice(args: string[],
             return;
 
         case DeviceVerb.Status:
-            await handleDeviceStatus(background);
+            await handleDeviceStatus(background, bootEntry);
             return;
 
         case DeviceVerb.Remove:
             exitUnlessOk(await runDeviceRemove({ skipConfirmation: Boolean(values.force) },
-                machineDeviceRemoveDependencies(background)));
+                machineDeviceRemoveDependencies(background, bootEntry)));
             return;
 
         default:
@@ -159,8 +167,54 @@ export async function handleDevice(args: string[],
                 printDeviceHelp();
                 return;
             }
-            CLIPrinter.error(`Unknown command "${verb}". Valid commands: login, connect, start, stop, status, remove.`);
+            CLIPrinter.error(`Unknown command "${verb}". Valid commands: ${Object.values(DeviceVerb).join(", ")}.`);
             process.exit(1);
+    }
+}
+
+/**
+ * `pinggy autostart [on | off | status]`. No word means status.
+ *
+ * @param background how `on` and `status` read the saved agent, and how `on` starts it. A test passes a fake.
+ * @param fileAccess how the agent start that `on` asks for settles file access. A test passes a fake.
+ * @param bootEntry how `on`, `off` and `status` read and change the boot entry. A test passes a fake.
+ */
+export async function handleAutostart(args: string[],
+                                      background: BackgroundAgentDependencies = machineBackgroundAgentDependencies(),
+                                      fileAccess: FileAccessDependencies = machineFileAccessDependencies(),
+                                      bootEntry: BootEntryDependencies = machineBootEntryDependencies()):
+    Promise<void> {
+    // `on` can start the daemon and the agent, and every shell the agent opens copies this environment.
+    takeEnvironmentToken();
+
+    const { values, positionals } = parseCliArgs(cliOptions, args);
+    configureLogger(values);
+    if (values.help || positionals[0] === "help") {
+        printAutostartHelp();
+        return;
+    }
+    // `pinggy device start`, with the token and the server from device.json.
+    const startAgent = () => handleDeviceConnect({
+        flagToken: undefined, environmentToken: undefined, manage: undefined, inBackground: true,
+        fileManager: undefined,
+    }, background, fileAccess);
+    exitUnlessOk(await runAutostartVerb(positionals[0],
+        machineAutostartDependencies(background, bootEntry, startAgent)));
+}
+
+/** @returns the process exit code */
+async function runAutostartVerb(word: string | undefined, dependencies: AutostartDependencies): Promise<number> {
+    switch (word ?? AutostartVerb.Status) {
+        case AutostartVerb.On:
+            return runAutostartOn(dependencies);
+        case AutostartVerb.Off:
+            return runAutostartOff(dependencies);
+        case AutostartVerb.Status:
+            return runAutostartStatus(dependencies);
+        default:
+            dependencies.printError(`Unknown autostart command "${word}". `
+                + `Valid commands: ${Object.values(AutostartVerb).join(", ")}.`);
+            return EXIT_FAILED;
     }
 }
 
@@ -178,7 +232,7 @@ export function refuseDevicesSpelling(args: string[]): void {
     process.exit(1);
 }
 
-/** Names the verb when it is 1 of the 6, else `--help`. Never the other arguments, which can hold a token. */
+/** Names the verb when it is a device verb, else `--help`. Never the other arguments, which can hold a token. */
 export function devicesSpellingMessage(args: string[]): string {
     const verbs: string[] = Object.values(DeviceVerb);
     const suggestion = verbs.includes(args[0]) ? args[0] : "--help";
@@ -251,7 +305,8 @@ async function handleDeviceConnect(request: ConnectRequest, background: Backgrou
     return EXIT_OK;
 }
 
-async function handleDeviceStatus(background: BackgroundAgentDependencies): Promise<void> {
+async function handleDeviceStatus(background: BackgroundAgentDependencies,
+                                  bootEntry: BootEntryDependencies): Promise<void> {
     const identity = background.readIdentity();
     if (!identity) {
         CLIPrinter.print(pico.yellow("This machine is not enrolled. Run: pinggy device login"));
@@ -268,7 +323,7 @@ async function handleDeviceStatus(background: BackgroundAgentDependencies): Prom
     CLIPrinter.print(`  Server     ${identity.server}`);
     CLIPrinter.print(`  Token      ${maskToken(identity.token)}`);
     CLIPrinter.print(`  Enrolled   ${identity.enrolled_at ?? pico.gray("never")}`);
-    CLIPrinter.print(`  Autostart  ${background.hasSavedAgent() ? "on, starts with the daemon" : pico.gray("off")}`);
+    CLIPrinter.print(`  Autostart  ${describeAutostartRow(isAutostartOn(background, bootEntry), bootEntry)}`);
     CLIPrinter.print(`  Files      ${describeFileAccess(identity)}`);
     if (foreground) {
         CLIPrinter.print(`  Foreground running in another terminal, PID ${foreground.pid}`);

@@ -9,11 +9,11 @@ describe("serviceInstallRefusal for the npm version", () => {
     // The installer updates an npm copy with npm, so the install command alone would bring the user back here.
     test("removes the npm copy before the install command", () => {
         expect(serviceInstallRefusal(npmContext("linux"))?.split("\n")).toEqual([
-            "The npm version of pinggy cannot run as a service.",
+            "The npm version of pinggy cannot turn on autostart.",
             "Remove it, install pinggy with the Pinggy installer, then run this command again:",
             "  npm uninstall -g pinggy",
             "  curl -fsSL https://pinggy.io/install.sh | sh",
-            "  pinggy daemon service-install",
+            "  pinggy autostart on",
         ]);
     });
 
@@ -36,7 +36,7 @@ describe("serviceInstallRefusal for a downloaded binary", () => {
     test("names the installed copy when one exists", () => {
         expect(serviceInstallRefusal(downloaded, (filePath) => filePath === "/home/user/.pinggy/bin/pinggy")?.split("\n")).toEqual([
             "This pinggy is not the installed one. Run this command with the installed copy:",
-            "  /home/user/.pinggy/bin/pinggy daemon service-install",
+            "  /home/user/.pinggy/bin/pinggy autostart on",
         ]);
     });
 

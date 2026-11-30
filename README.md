@@ -12,7 +12,7 @@ Create secure, shareable tunnels to your localhost and manage them from the comm
 - Foreground (live TUI) and detached (`-b`) tunnel modes
 - Lifecycle commands: `ps`, `start`, `stop`, `restart`, `attach`
 - Per-tunnel and per-daemon log files with `pinggy logs` (tail, follow, rotation-safe)
-- System-service install for auto-start at boot (systemd, launchd, Task Scheduler)
+- Device autostart with `pinggy autostart on` (systemd, launchd, Task Scheduler)
 - Remote management via secure WebSocket connection (works with Pinggy Dashboard)
 - Pinggy Devices: enrol the machine with `pinggy device` and keep it visible in the dashboard
 - Save and load configuration files
@@ -299,7 +299,23 @@ Then it prints the device id, server, masked token, and enrolment time from the 
 pinggy device remove
 ```
 
-Prints the device id and whether the device is connected now, in the background or with `--foreground` in another terminal, then asks "Remove this device from this machine? [y/N]". Only `y` removes it: the command stops the device agent, then deletes the local credential. With no terminal, it refuses unless you add `-f`, which removes without asking. The device still exists in the dashboard. Delete it there to revoke it, because a machine that has lost its credential cannot authenticate the delete.
+Prints the device id and whether the device is connected now, in the background or with `--foreground` in another terminal, then asks "Remove this device from this machine? [y/N]". Only `y` removes it: the command stops the device agent, then deletes the local credential. With no terminal, it refuses unless you add `-f`, which removes without asking. The device still exists in the dashboard. Delete it there to revoke it, because a machine that has lost its credential cannot authenticate the delete. When autostart is on, remove turns it off too.
+
+### Start on boot
+
+```bash
+pinggy autostart on       # Bring this device online each time this computer starts
+pinggy autostart off      # Stop that. The device stays online until the next restart
+pinggy autostart status   # Show whether it is on. `pinggy autostart` alone does the same
+```
+
+`on` writes a boot entry that starts the daemon: a systemd user service on Linux, a launchd agent on macOS, a Task Scheduler task on Windows. On Linux it also turns on lingering, so the device comes online at boot with nobody signed in. On macOS and Windows it comes online when you sign in. Only the copy the Pinggy installer put in place may write the entry, so the npm version and a downloaded binary are refused with the command to run instead.
+
+A restart brings the device back only when the daemon also runs its agent, which `login`, `connect` and `start` set up and `--foreground` does not. So `on` checks that first. With no background agent, it asks "Start it now, and each time this computer starts? [Y/n]" before it starts one. With no terminal it asks nothing and names `pinggy device start`. On a machine that is not signed in, it refuses and names `pinggy device login`.
+
+`off` removes the boot entry and stops nothing, so it is safe to run from the dashboard's browser terminal. To take the device offline now, run `pinggy device stop`.
+
+`pinggy daemon service-install` and `pinggy daemon service-uninstall` were the old names. They now print the new command and exit 1.
 
 ### Reconnect and stop conditions
 
@@ -339,11 +355,11 @@ It enrols, learns its device id and heartbeat interval from the dashboard, and s
 
 ### Devices, tunnels, and the daemon
 
-- By default the daemon runs the agent. `pinggy device connect` and `login` start a daemon when none runs. `pinggy daemon stop` stops the agent with every tunnel, and so does a reboot. Every daemon start runs it again, until `pinggy device remove`. `pinggy device stop` stops it until the daemon starts again. With `pinggy daemon service-install`, the daemon starts at sign-in, so the device comes back online after a reboot. `pinggy device start` or `pinggy device connect` starts it again after a stop.
+- By default the daemon runs the agent. `pinggy device connect` and `login` start a daemon when none runs. `pinggy daemon stop` stops the agent with every tunnel, and so does a reboot. Every daemon start runs it again, until `pinggy device remove`. `pinggy device stop` stops it until the daemon starts again. With `pinggy autostart on`, the daemon starts with the computer, so the device comes back online after a reboot. `pinggy device start` or `pinggy device connect` starts it again after a stop.
 - With `--foreground` the agent is its own process. It never starts the daemon, `pinggy daemon stop` leaves it running, and Ctrl+C on it leaves every tunnel running.
 - 1 enrolment per machine. The newest successful connect overwrites `device.json`, and a `--token` on the command line beats the stored one.
 - 1 agent per machine. `connect` and `login` refuse while another terminal runs a `--foreground` agent. `--foreground` is refused while the daemon runs an agent. Stop that one first with `pinggy device stop`.
-- `pinggy device remove` stops a running agent, in the background or with `--foreground` in another terminal, before it deletes the credential file.
+- `pinggy device remove` stops a running agent, in the background or with `--foreground` in another terminal, before it deletes the credential file. Then it removes the boot entry, when there is one.
 
 
 ## Usage

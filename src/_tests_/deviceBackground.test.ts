@@ -17,6 +17,7 @@ import {
 import { ErrorCode } from '../types.js';
 import { EXIT_FAILED, EXIT_OK } from '../devices/login/deviceLogin.js';
 import { plain } from './helpers/fakeDashboard.js';
+import { FakeBootEntryOptions, fakeBootEntry } from './helpers/fakeBootEntry.js';
 
 /**
  * The CLI's half of `pinggy device connect`, which runs the agent in the daemon unless `--foreground`: a new
@@ -72,6 +73,9 @@ function harness(options: {
     interactive?: boolean;
     /** The answer to the file access question, or CTRL_C. Default: Enter. */
     fileAnswer?: string;
+    /** Whether daemon-config.json saves the background agent. Default: no. */
+    savedAgent?: boolean;
+    bootEntry?: FakeBootEntryOptions;
 } = {}) {
     const calls: string[] = [];
     const printed: string[] = [];
@@ -103,7 +107,7 @@ function harness(options: {
         readIdentity: () => (options.stored === undefined ? STORED : options.stored),
         readForegroundAgent: () => options.foreground ?? null,
         findDaemon: () => options.running ?? null,
-        hasSavedAgent: () => false,
+        hasSavedAgent: () => options.savedAgent ?? false,
         forgetSavedAgent: () => { calls.push('forget saved agent'); },
         ensureDaemon: async () => {
             calls.push('ensureDaemon');
@@ -137,7 +141,8 @@ function harness(options: {
         writeIdentity: (identity) => { calls.push(`write file_manager=${identity.file_manager}`); },
         print: (message) => { printed.push(plain(message)); },
     };
-    return { dependencies, fileAccess, calls, printed, verifiedFileManager };
+    const bootEntry = fakeBootEntry(options.bootEntry, calls);
+    return { dependencies, fileAccess, bootEntry, calls, printed, verifiedFileManager };
 }
 
 describe('differsFromStored', () => {
@@ -418,7 +423,7 @@ describe('handleDevice', () => {
     test('status names the --foreground agent in another terminal', async () => {
         const cli = harness({ foreground: { pid: 31337, started_at: '2026-11-06T10:00:00.000Z' } });
 
-        await handleDevice(['status'], cli.dependencies, cli.fileAccess);
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
 
         expect(printed).toContain('  Foreground running in another terminal, PID 31337');
     });
@@ -443,7 +448,7 @@ describe('handleDevice', () => {
     test('status adds the background agent', async () => {
         const cli = harness({ running: daemon(), agent: { statuses: [CONNECTED] } });
 
-        await handleDevice(['status'], cli.dependencies, cli.fileAccess);
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
 
         expect(printed).toContain(`  Device id  ${DEVICE_ID}`);
         expect(cli.printed).toEqual(['  Background connected since 2026-10-15T10:00:01.000Z, in the daemon, PID 4242']);
@@ -477,7 +482,7 @@ describe('handleDevice', () => {
     test.each(STATE_CASES)('status prints the state first: %s', async (_label, options, state) => {
         const cli = harness(options);
 
-        await handleDevice(['status'], cli.dependencies, cli.fileAccess);
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
 
         expect(printed[0]).toBe(`  State      ${state}`);
     });
@@ -485,9 +490,31 @@ describe('handleDevice', () => {
     test('status asks the daemon once', async () => {
         const cli = harness({ running: daemon(), agent: { statuses: [CONNECTED] } });
 
-        await handleDevice(['status'], cli.dependencies, cli.fileAccess);
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
 
         expect(cli.calls).toEqual(['status']);
+    });
+
+    // "on" only when a restart brings the device back: the boot entry starts the daemon, the saved agent starts the
+    // agent in it.
+    const AUTOSTART_OFF_ROW = '  Autostart  off. To turn it on, run: pinggy autostart on';
+    const AUTOSTART_CASES: [string, Parameters<typeof harness>[0], string][] = [
+        ['boot entry and saved agent', { savedAgent: true, bootEntry: { present: true } },
+            '  Autostart  on, comes online each time this computer starts'],
+        ['boot entry and saved agent, starting at sign-in', {
+            savedAgent: true, bootEntry: { present: true, platform: 'darwin', startsBeforeSignIn: false },
+        }, '  Autostart  on, comes online each time you sign in to this computer'],
+        ['a saved agent with no boot entry', { savedAgent: true }, AUTOSTART_OFF_ROW],
+        ['a boot entry with no saved agent', { bootEntry: { present: true } }, AUTOSTART_OFF_ROW],
+        ['neither', {}, AUTOSTART_OFF_ROW],
+    ];
+
+    test.each(AUTOSTART_CASES)('status prints the Autostart row: %s', async (_label, options, row) => {
+        const cli = harness(options);
+
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
+
+        expect(printed).toContain(row);
     });
 });
 
@@ -588,7 +615,7 @@ describe('the file access question', () => {
     ])('status prints the saved answer %s as Files %s', async (fileManager, line) => {
         const cli = harness({ stored: { ...STORED, file_manager: fileManager } });
 
-        await handleDevice(['status'], cli.dependencies, cli.fileAccess);
+        await handleDevice(['status'], cli.dependencies, cli.fileAccess, cli.bootEntry);
 
         expect(printed).toContain(`  Files      ${line}`);
     });
