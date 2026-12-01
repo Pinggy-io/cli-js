@@ -36,7 +36,7 @@ import { handleAttach } from "./handlers/attachCommand.js";
 import { handleLogs } from "./handlers/logsCommand.js";
 import { handleLog } from "./handlers/logCommand.js";
 import { handleRestart } from "./handlers/restartCommand.js";
-import { handleDevice, refuseDevicesSpelling } from "./handlers/deviceCommand.js";
+import { handleAutostart, handleDevice, refuseDevicesSpelling } from "./handlers/deviceCommand.js";
 import { handleUpdate } from "./handlers/updateCommand.js";
 import { TunnelClient } from "../../daemon/tunnelClient.js";
 import {
@@ -100,6 +100,9 @@ export async function handleSubcommand(rawArgs: string[]): Promise<void> {
             return;
         case Subcommand.Update:
             await handleUpdate(rest);
+            return;
+        case Subcommand.Autostart:
+            await handleAutostart(rest);
             return;
     }
 }

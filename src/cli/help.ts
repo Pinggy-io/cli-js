@@ -84,6 +84,7 @@ export function printHelpMessage() {
   console.log("  pinggy device login --foreground                             # Same, with the agent in this terminal");
   console.log("  pinggy device status                                         # Show this device and its agent");
   console.log("  pinggy device stop                                           # Stop the background agent");
+  console.log("  pinggy autostart on                                          # Bring this device online each time this computer starts");
 
   console.log("\nUpdates:");
   console.log("  pinggy update --check                                        # Print the latest version");
@@ -95,6 +96,4 @@ export function printHelpMessage() {
   console.log("  pinggy daemon start                                          # Start the background daemon");
   console.log("  pinggy daemon stop                                           # Stop the daemon (stops all tunnels)");
   console.log("  pinggy daemon status                                         # Show daemon PID and uptime");
-  console.log("  pinggy daemon service-install                                # Run the daemon at login as a system service");
-  console.log("  pinggy daemon service-uninstall                              # Stop the daemon and remove the system service");
 }

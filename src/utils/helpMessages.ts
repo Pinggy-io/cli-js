@@ -6,8 +6,6 @@ export function printDaemonHelp(): void {
     console.log("  start                    Start the daemon process");
     console.log("  stop                     Stop the daemon (stops all tunnels)");
     console.log("  status                   Show daemon PID and uptime");
-    console.log("  service-install          Run the daemon at login as a system service");
-    console.log("  service-uninstall        Stop the daemon and remove the system service");
     console.log("Tunnel operations:");
     console.log("  pinggy ps                List running tunnels");
     console.log("  pinggy stop <name|id>    Stop a specific tunnel");
@@ -60,6 +58,11 @@ export function printDeviceHelp(): void {
     console.log("                           The device stays in the dashboard\n");
     console.log("By default the agent runs in the daemon, and stays connected after this terminal closes.");
     console.log("Each time the daemon starts, it starts the agent again, until remove.\n");
+    console.log("Start on boot:");
+    console.log("  pinggy autostart on      Bring this device online each time this computer starts");
+    console.log("  pinggy autostart off     Stop that. The device stays online until the next restart");
+    console.log("  pinggy autostart status  Show whether it is on");
+    console.log("On macOS and Windows it starts when you sign in. On Linux it starts at boot.\n");
     console.log("Options:");
     console.log("  --foreground             login, connect and start: run the agent in this terminal until Ctrl+C");
     console.log("  -b                       login, connect and start: run the agent in the background. The default");
@@ -72,6 +75,17 @@ export function printDeviceHelp(): void {
     console.log("Environment:");
     console.log("  DEVICE_AGENT_TOKEN       connect and start: the device token, when --token is not given.");
     console.log("                           With no --manage, it dials dashboard.pinggy.io. Removed once read\n");
+}
+
+export function printAutostartHelp(): void {
+    console.log("\nUsage: pinggy autostart [on | off | status]\n");
+    console.log("Bring this device online each time this computer starts.");
+    console.log("On macOS and Windows it starts when you sign in. On Linux it starts at boot.\n");
+    console.log("Commands:");
+    console.log("  on                       Turn it on. Asks first when the device agent does not run in the");
+    console.log("                           background");
+    console.log("  off                      Turn it off. The device stays online until the next restart");
+    console.log("  status                   Show whether it is on. The default\n");
 }
 
 export function printUpdateHelp(): void {

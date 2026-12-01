@@ -12,12 +12,24 @@ import pico from "picocolors";
 import { getAutoStartConfigs } from "../../configStore.js";
 import { startDaemon, stopDaemon, getDaemonInfo, isDaemonRunning, daemonIpcVersion, isIpcCompatible, ipcMismatchMessage } from "../../../daemon/lifecycle/daemonManager.js";
 import { DaemonHost } from "../../../daemon/ipc/ipcRoutes.js";
-import { installService, uninstallService } from "../../../daemon/lifecycle/serviceInstaller.js";
+import { AUTOSTART_OFF_COMMAND, AUTOSTART_ON_COMMAND } from "../../../daemon/lifecycle/serviceInstaller.js";
 import { printDaemonHelp } from "../../../utils/helpMessages.js";
 import { errorMessage } from "../../../utils/util.js";
 import {
     describeAgentForDaemonStatus, isAgentRunning, machineBackgroundAgentDependencies, readBackgroundAgent,
 } from "../../../devices/backgroundAgent.js";
+
+/** The verbs `pinggy autostart` replaced. A setup script that still runs one learns the new command. */
+const RENAMED_DAEMON_VERBS: ReadonlyMap<string, string> = new Map([
+    ["service-install", AUTOSTART_ON_COMMAND],
+    ["service-uninstall", AUTOSTART_OFF_COMMAND],
+]);
+
+/** The message for a verb `pinggy autostart` replaced, or null for any other verb. */
+export function renamedDaemonVerbMessage(verb: string): string | null {
+    const replacement = RENAMED_DAEMON_VERBS.get(verb);
+    return replacement ? `"pinggy daemon ${verb}" is now "${replacement}".` : null;
+}
 
 // Daemon command router
 
@@ -42,18 +54,22 @@ export async function handleDaemon(args: string[]): Promise<void> {
             await handleDaemonStatus();
             return;
 
-        case "service-install":
-            installService();
+        case "help":
+        case "--help":
+        case "-h":
+            printDaemonHelp();
             return;
 
-        case "service-uninstall":
-            await uninstallService();
-            return;
-
-        default:
+        default: {
+            const renamed = renamedDaemonVerbMessage(verb);
+            if (renamed) {
+                CLIPrinter.error(renamed);
+                process.exit(1);
+            }
             CLIPrinter.error(`Unknown daemon command: "${verb}"`);
             printDaemonHelp();
             return;
+        }
     }
 }
 

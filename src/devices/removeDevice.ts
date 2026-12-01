@@ -1,8 +1,10 @@
 /**
  * `pinggy device remove`: show the device and whether it is connected, ask, stop every agent, then delete
- * device.json. The device stays in the dashboard.
+ * device.json and the boot entry. The device stays in the dashboard.
  */
 import pico from "picocolors";
+import { BootEntryDependencies } from "./autostart.js";
+import { errorMessage } from "../utils/util.js";
 import { DeviceIdentity, clearDeviceIdentity } from "./deviceIdentity.js";
 import {
     BackgroundAgentDependencies, BackgroundAgentReading, describeAgent, isAgentRunning, readBackgroundAgent,
@@ -29,6 +31,8 @@ export interface DeviceRemoveOptions {
 export interface DeviceRemoveDependencies {
     background: BackgroundAgentDependencies;
     foreground: ForegroundStopDependencies;
+    /** With no device left, the boot entry would start the daemon at every boot for nothing. */
+    bootEntry: BootEntryDependencies;
     clearIdentity(): boolean;
     isInteractive(): boolean;
     prompter: Prompter;
@@ -37,10 +41,12 @@ export interface DeviceRemoveDependencies {
     printError(message: string): void;
 }
 
-export function machineDeviceRemoveDependencies(background: BackgroundAgentDependencies): DeviceRemoveDependencies {
+export function machineDeviceRemoveDependencies(background: BackgroundAgentDependencies,
+                                                bootEntry: BootEntryDependencies): DeviceRemoveDependencies {
     return {
         background,
         foreground: machineForegroundStopDependencies(),
+        bootEntry,
         clearIdentity: clearDeviceIdentity,
         isInteractive: isInteractiveTerminal,
         prompter: terminalPrompter,
@@ -55,6 +61,8 @@ interface DeviceActivity {
     identity: DeviceIdentity | null;
     background: BackgroundAgentReading | null;
     foreground: ForegroundAgentRecord | null;
+    /** True when a boot entry exists. */
+    autostart: boolean;
 }
 
 async function readActivity(dependencies: DeviceRemoveDependencies): Promise<DeviceActivity> {
@@ -63,12 +71,13 @@ async function readActivity(dependencies: DeviceRemoveDependencies): Promise<Dev
         identity: dependencies.background.readIdentity(),
         background: reading && isAgentRunning(reading.status) ? reading : null,
         foreground: dependencies.background.readForegroundAgent(),
+        autostart: dependencies.bootEntry.read().present,
     };
 }
 
-/** The device, and every agent that keeps it online, before the question. */
+/** The device, every agent that keeps it online, and autostart, before the question. */
 export function describeActivity(activity: DeviceActivity): string[] {
-    const { identity, background, foreground } = activity;
+    const { identity, background, foreground, autostart } = activity;
     const lines: string[] = [];
     if (identity) {
         const deviceAgentId = identity.device_agent_id ?? "(id not yet assigned)";
@@ -84,6 +93,9 @@ export function describeActivity(activity: DeviceActivity): string[] {
         lines.push("Removing it stops the agent, and the device shows offline in the dashboard.");
     } else {
         lines.push("The device is not connected now.");
+    }
+    if (autostart) {
+        lines.push("Removing it also turns off autostart.");
     }
     return lines;
 }
@@ -126,6 +138,15 @@ export async function runDeviceRemove(options: DeviceRemoveOptions,
     if (dependencies.clearIdentity()) {
         dependencies.printSuccess("Local device credential removed.");
         dependencies.print(pico.gray("The device still exists in the dashboard. Delete it there to revoke it."));
+    }
+    if (activity.autostart) {
+        try {
+            dependencies.bootEntry.remove();
+        } catch (err) {
+            dependencies.printError(errorMessage(err));
+            return EXIT_FAILED;
+        }
+        dependencies.printSuccess("Autostart is off.");
     }
     return EXIT_OK;
 }
