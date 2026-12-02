@@ -53,8 +53,8 @@ interface DownloadSource extends ResolvedItem {
 
 /** A request that passed every check. */
 export interface PreparedDownload {
-    /** The answer without `transfer_id`. */
-    answer: Omit<FileDownloadAnswer, "transfer_id">;
+    /** The answer without `transfer_id` and `window_bytes`, which the handler adds. */
+    answer: Omit<FileDownloadAnswer, "transfer_id" | "window_bytes">;
     sources: DownloadSource[];
     /** 1 file, opened at the check. Null for a folder or several items. */
     singleFile: ZipItem | null;

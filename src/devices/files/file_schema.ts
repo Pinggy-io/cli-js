@@ -339,11 +339,13 @@ export interface FileMkdirAnswer {
 export type FileMkdirResult = FileMkdirAnswer | FileError;
 
 /**
- * A download the agent approved. `transfer_id` is the label of the data channel the tab opens next. `size` and
+ * A download the agent approved. `transfer_id` is the label of the data channel the tab opens next. `window_bytes` is
+ * the window this agent keeps on that channel, from `welcome`: the tab acks at least that often. `size` and
  * `modified_at` only for 1 file: a folder or several items send `total` on the channel instead.
  */
 export interface FileDownloadAnswer {
     transfer_id: string;
+    window_bytes: number;
     /** The zip's name: `demo.mp4.zip`, `web.zip`, or the folder's name for several items. */
     name: string;
     size?: number;
@@ -352,9 +354,13 @@ export interface FileDownloadAnswer {
 
 export type FileDownloadResult = FileDownloadAnswer | FileError;
 
-/** An upload the agent approved: the label of the data channel the tab opens next. */
+/**
+ * An upload the agent approved: the label of the data channel the tab opens next, and the window this agent enforces
+ * on it, from `welcome`. The tab keeps at most `window_bytes` sent and not acked.
+ */
 export interface FileUploadAnswer {
     transfer_id: string;
+    window_bytes: number;
 }
 
 export type FileUploadResult = FileUploadAnswer | FileError;

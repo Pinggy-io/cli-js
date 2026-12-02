@@ -345,7 +345,7 @@ export class FileHandler {
                 void releaseDownload(prepared, dependencies.transferrer);
             },
         });
-        return { transfer_id: transferId, ...prepared.answer };
+        return { transfer_id: transferId, window_bytes: this.transferWindowBytes, ...prepared.answer };
     }
 
     /**
@@ -382,7 +382,7 @@ export class FileHandler {
                 void discardUpload(prepared, dependencies);
             },
         });
-        return { transfer_id: transferId };
+        return { transfer_id: transferId, window_bytes: this.transferWindowBytes };
     }
 
     /** `work`'s answer. A bug that throws becomes `file_operation_failed`, not an unhandled rejection. */

@@ -169,7 +169,8 @@ describe('a file', () => {
         const contents = Buffer.alloc(3 * MEBIBYTE + 5, 7);
         const { zip, bytes } = await clientZip([{ name: 'report.pdf', input: contents }]);
         const target = path.join(makeFolder('docs'), 'report.pdf');
-        const { port } = await upload(harness(), target, 'file', zip, bytes);
+        const { answer, port } = await upload(harness(), target, 'file', zip, bytes);
+        expect(answer).toEqual({ transfer_id: expect.stringMatching(/^ft-[0-9a-f]{32}$/), window_bytes: WINDOW_BYTES });
         expect(doneOf(port)).toEqual({ path: target, skipped_count: 0, skipped: [] });
         expect(fs.readFileSync(target).equals(contents)).toBe(true);
         expect(lastAck(port)).toBe(zip.length);
