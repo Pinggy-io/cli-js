@@ -5,12 +5,14 @@
  *
  * Usage: node scripts/check_linux_addons.js <x64|arm64>
  *
- * It checks node-pty's pty.node and the SDK's addon.node and libpinggy.so. libpinggy.so needs the
+ * It checks node-pty's pty.node, the SDK's addon.node and libpinggy.so, and node-datachannel's
+ * node_datachannel.node from its glibc package for the architecture. libpinggy.so needs the
  * system's OpenSSL 3, so the oldest distro the CLI runs on is RHEL 9: glibc 2.34, and GCC 11's
  * libgcc_s and libstdc++. A native file needs the symbol versions of the machine that compiled it.
  * pty.node compiled on Ubuntu 26.04 needs GLIBC_2.42, and the terminal then stays off on Ubuntu 24.04.
  * scripts/build_node_pty_linux.sh compiles it on Debian 12. The SDK's files come prebuilt, unless the
- * download fails and node-pre-gyp compiles them on this machine.
+ * download fails and node-pre-gyp compiles them on this machine. npm installs node-datachannel's prebuilt
+ * file only for the machine it runs on, so the binary for an architecture is packed on that architecture.
  */
 
 import { existsSync, readFileSync } from 'fs';
@@ -21,6 +23,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const NODE_PTY_REMEDY = 'Run npm ci on Linux, then scripts/build_node_pty_linux.sh, on the architecture the binary targets.';
 const SDK_REMEDY = 'Run npm ci again on Linux, on the architecture the binary targets, so it downloads the SDK\'s prebuilt files.';
+const DATACHANNEL_REMEDY = 'Run npm ci on Linux with glibc, on the architecture the binary targets, so npm installs node-datachannel\'s package for it.';
 
 const NATIVE_FILES = [
     { file: 'node_modules/node-pty/build/Release/pty.node', remedy: NODE_PTY_REMEDY },
@@ -159,10 +162,19 @@ function checkFile(nativeFile, arch) {
     console.log(`check_linux_addons: ${nativeFile.file} is ${arch} and needs ${needs}.`);
 }
 
+/** The files above, and node-datachannel's, whose package is named for the architecture. */
+function nativeFilesFor(arch) {
+    const datachannel = {
+        file: `node_modules/@node-datachannel/linux-${arch}-gnu/node_datachannel.node`,
+        remedy: DATACHANNEL_REMEDY,
+    };
+    return [...NATIVE_FILES, datachannel];
+}
+
 function main() {
     const arch = process.argv[2];
     if (!MACHINES[arch]) fail(`usage: node scripts/check_linux_addons.js <${Object.keys(MACHINES).join('|')}>`);
-    for (const nativeFile of NATIVE_FILES) checkFile(nativeFile, arch);
+    for (const nativeFile of nativeFilesFor(arch)) checkFile(nativeFile, arch);
 }
 
 main();

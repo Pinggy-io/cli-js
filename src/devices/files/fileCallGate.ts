@@ -1,5 +1,6 @@
 import {
-    FileCallTimeoutError, FileSystemCopier, FileSystemMaker, FileSystemReader, FileSystemRemover, callTimeoutError,
+    FileCallTimeoutError, FileSystemCopier, FileSystemMaker, FileSystemReader, FileSystemRemover,
+    FileSystemTransferrer, callTimeoutError,
 } from "./fileSystem.js";
 
 /**
@@ -173,5 +174,19 @@ export function gatedCopier(copier: FileSystemCopier, gate: FileCallGate, timeou
         rename: (from, to) => gate.run(() => copier.rename(from, to), timeoutMillis),
         unlink: (target) => gate.run(() => copier.unlink(target), timeoutMillis),
         freeBytes: (folder) => gate.run(() => copier.freeBytes(folder), timeoutMillis),
+    };
+}
+
+/** `transferrer` with each call through `gate`. A read or a write of 1 piece is 1 call, as for a copy. */
+export function gatedTransferrer(transferrer: FileSystemTransferrer, gate: FileCallGate,
+                                 timeoutMillis: number): FileSystemTransferrer {
+    return {
+        ...gatedCopier(transferrer, gate, timeoutMillis),
+        access: (target, mode) => gate.run(() => transferrer.access(target, mode), timeoutMillis),
+        fstat: (handle) => gate.run(() => transferrer.fstat(handle), timeoutMillis),
+        readAt: (handle, buffer, length, position) => gate.run(() => transferrer.readAt(handle, buffer, length,
+            position), timeoutMillis),
+        rmdir: (target) => gate.run(() => transferrer.rmdir(target), timeoutMillis),
+        createUploadedFile: (target) => gate.run(() => transferrer.createUploadedFile(target), timeoutMillis),
     };
 }

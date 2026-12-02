@@ -3,7 +3,8 @@ import { z } from "zod";
 /**
  * Frames and payloads for the `file` channel: the file manager on the device page.
  *
- * 6 ops, each answered on the request's own id and op. The agent keeps nothing between 2 requests.
+ * 8 ops, each answered on the request's own id and op. The agent keeps nothing between 2 requests, except a
+ * transfer it approved, which waits for its data channel.
  *
  * - `list`: 1 page of 1 folder. Sorting and the hidden filter run here, over the whole folder, because
  *   the browser only ever holds the pages it asked for.
@@ -15,6 +16,9 @@ import { z } from "zod";
  *   `delete` does, and runs to the end.
  * - `move`: `copy`'s request, answer and `progress`, but the item leaves where it was. A rename is a move whose
  *   target path has a new last part.
+ * - `download`: 1 zip of 1 or more items in 1 folder, streamed on a data channel of the direct link. The answer names
+ *   the channel: `transfer_id`. The bytes never pass through the dashboard.
+ * - `upload`: 1 zip from the tab, saved beside the target on a data channel, then unpacked into a free name.
  *
  * Each request names 1 item by its full path, with no current folder. The tab sends a selection of several items
  * as 1 request each.
@@ -27,6 +31,8 @@ export const OP_DELETE = "delete";
 export const OP_MKDIR = "mkdir";
 export const OP_COPY = "copy";
 export const OP_MOVE = "move";
+export const OP_DOWNLOAD = "download";
+export const OP_UPLOAD = "upload";
 /** The only event with an id: the request it reports on. Agent to dashboard only. */
 export const OP_PROGRESS = "progress";
 
@@ -79,6 +85,17 @@ export const ERROR_NO_SPACE = "no_space";
  * item is or holds 1, and was not moved.
  */
 export const ERROR_SPECIAL_FILE = "special_file";
+/** The last `welcome` did not say `file_transfer_enabled: true`, or the direct link library did not load here. */
+export const ERROR_FILE_TRANSFER_DISABLED = "file_transfer_disabled";
+/** On a download's channel: a file's size or modified time changed while it was read. */
+export const ERROR_FILE_CHANGED = "file_changed";
+/** On a transfer's channel: 60 s with no bytes and no acks while the other side owed some. */
+export const ERROR_TRANSFER_TIMEOUT = "transfer_timeout";
+/**
+ * In an upload's `done`, never an answer: a file whose name an earlier entry took, on a disk that ignores letter case
+ * or Unicode form. The entry is skipped.
+ */
+export const ERROR_DUPLICATE_NAME = "duplicate_name";
 
 export const SORT_BY_NAME = "name";
 export const SORT_BY_SIZE = "size";
@@ -156,6 +173,36 @@ export const FileCopyRequestSchema = z.object({
 export type FileCopyRequest = z.infer<typeof FileCopyRequestSchema>;
 
 export type FileOnConflict = NonNullable<FileCopyRequest["on_conflict"]>;
+
+/**
+ * `download`: 1 or more full paths, all in 1 folder, written into 1 zip. The shape only: the path rules depend on the
+ * device's OS. Not strict.
+ */
+export const FileDownloadRequestSchema = z.object({
+    paths: z.array(z.string()).min(1),
+});
+
+export type FileDownloadRequest = z.infer<typeof FileDownloadRequestSchema>;
+
+export const UPLOAD_KIND_FILE = "file";
+export const UPLOAD_KIND_FOLDER = "folder";
+
+/** A byte count JSON carries exactly: an integer from 0 to 2^53 - 1. */
+const ByteCountSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+
+/**
+ * `upload`: the target, what it is, and 2 sizes. No entry list: the entries are checked as the zip unpacks, so the
+ * request has 1 size for 1 file or 40 000. `bytes` is the sum of the entries' sizes, `zip_bytes` the zip's exact
+ * size. Not strict.
+ */
+export const FileUploadRequestSchema = z.object({
+    path: z.string(),
+    kind: z.enum([UPLOAD_KIND_FILE, UPLOAD_KIND_FOLDER]),
+    bytes: ByteCountSchema,
+    zip_bytes: ByteCountSchema,
+});
+
+export type FileUploadRequest = z.infer<typeof FileUploadRequestSchema>;
 
 /** What `lstat` can say a path is. */
 export type FileKnownType = "file" | "directory" | "symlink" | "other";
@@ -290,6 +337,37 @@ export interface FileMkdirAnswer {
 }
 
 export type FileMkdirResult = FileMkdirAnswer | FileError;
+
+/**
+ * A download the agent approved. `transfer_id` is the label of the data channel the tab opens next. `size` and
+ * `modified_at` only for 1 file: a folder or several items send `total` on the channel instead.
+ */
+export interface FileDownloadAnswer {
+    transfer_id: string;
+    /** The zip's name: `demo.mp4.zip`, `web.zip`, or the folder's name for several items. */
+    name: string;
+    size?: number;
+    modified_at?: number;
+}
+
+export type FileDownloadResult = FileDownloadAnswer | FileError;
+
+/** An upload the agent approved: the label of the data channel the tab opens next. */
+export interface FileUploadAnswer {
+    transfer_id: string;
+}
+
+export type FileUploadResult = FileUploadAnswer | FileError;
+
+/** 1 upload entry the device did not store, listed in `done`. */
+export interface FileSkippedEntry {
+    /** The entry's path inside the upload, with `/` between parts. */
+    path: string;
+    /** {@link ERROR_INVALID_NAME} or {@link ERROR_DUPLICATE_NAME}. */
+    code: string;
+    /** `duplicate_name` only: the earlier entry that took the name, when the agent can tell. */
+    same_as?: string;
+}
 
 export function fileError(code: string, message: string): FileError {
     return { error: { code, message } };

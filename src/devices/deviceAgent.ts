@@ -28,6 +28,10 @@ import { PtySession, isTerminalSupported, spawnPty } from "./terminal/ptySession
 import { readShellEnvironment, resolveShell } from "./terminal/shellAllowlist.js";
 import { processTableReader, resolvedHomeDirectory } from "./terminal/shellContext.js";
 import { recordForegroundAgent } from "./foregroundAgent.js";
+import { CHANNEL_DIRECT } from "./directLink/direct_schema.js";
+import { DirectLinkHandler, candidateEvent } from "./directLink/directLinkHandler.js";
+import { DirectLinks } from "./directLink/directLinks.js";
+import { isDirectLinkSupported, loadDirectLinkLibrary } from "./directLink/directLinkRuntime.js";
 
 export { printConnected } from "./deviceAgentReporter.js";
 
@@ -90,6 +94,12 @@ const BASE_CAPABILITIES = ["tunnel", "stats", "tunnel_control", "tunnel_update",
 const CAPABILITY_TERMINAL = "terminal";
 const CAPABILITY_TERMINAL_SNAPSHOT = "terminal_snapshot";
 const CAPABILITY_TERMINAL_RESYNC = "terminal_resync";
+/**
+ * `direct_link` lets the dashboard send `direct/offer` and `direct/candidate`. `file_transfer` lets it send
+ * `file/download` and `file/upload`, whose bytes travel on a direct link. Both only where node-datachannel loads.
+ */
+const CAPABILITY_DIRECT_LINK = "direct_link";
+const CAPABILITY_FILE_TRANSFER = "file_transfer";
 
 /**
  * `terminal` only when node-pty actually loads here. It is what un-greys the Terminal button, so an
@@ -98,12 +108,22 @@ const CAPABILITY_TERMINAL_RESYNC = "terminal_resync";
  * `terminal_snapshot` only beside `terminal`, and only when the headless terminal loads.
  * The dashboard asks for a screen only from an agent that advertises it. `terminal_resync`
  * rides on the same condition: skipping output needs the screen to resync with.
+ *
+ * `direct_link` and `file_transfer` only when node-datachannel loads here, for the same reason.
  */
-export function buildCapabilities(terminalSupported: boolean, screenRestoreSupported = false): string[] {
-    if (!terminalSupported) return BASE_CAPABILITIES;
-    return screenRestoreSupported
-        ? [...BASE_CAPABILITIES, CAPABILITY_TERMINAL, CAPABILITY_TERMINAL_SNAPSHOT, CAPABILITY_TERMINAL_RESYNC]
-        : [...BASE_CAPABILITIES, CAPABILITY_TERMINAL];
+export function buildCapabilities(terminalSupported: boolean, screenRestoreSupported = false,
+                                  directLinkSupported = false): string[] {
+    const capabilities = [...BASE_CAPABILITIES];
+    if (terminalSupported) {
+        capabilities.push(CAPABILITY_TERMINAL);
+        if (screenRestoreSupported) {
+            capabilities.push(CAPABILITY_TERMINAL_SNAPSHOT, CAPABILITY_TERMINAL_RESYNC);
+        }
+    }
+    if (directLinkSupported) {
+        capabilities.push(CAPABILITY_DIRECT_LINK, CAPABILITY_FILE_TRANSFER);
+    }
+    return capabilities;
 }
 
 /**
@@ -175,6 +195,7 @@ interface RunContext {
     handshakeTimeoutMillis: number;
     terminalHandler: TerminalHandler;
     fileHandler: FileHandler;
+    directLinkHandler: DirectLinkHandler;
     connection: Connection;
     reporter: DeviceAgentReporter;
     writeIdentity: (identity: DeviceIdentity) => void;
@@ -215,7 +236,7 @@ function buildHello(terminalHandler: TerminalHandler): Hello {
         agent_version: getVersion(),
         os: os.platform(),
         hostname: os.hostname(),
-        capabilities: buildCapabilities(isTerminalSupported(), isScreenMirrorSupported()),
+        capabilities: buildCapabilities(isTerminalSupported(), isScreenMirrorSupported(), isDirectLinkSupported()),
         terminals: terminalHandler.held(),
     };
 }
@@ -280,6 +301,18 @@ export function startDeviceAgent(token: string, manage?: string, options: Device
     // 1 for the whole run, not 1 per socket: a shell outlives the connection that opened it. Frames
     // go to whichever socket is live, and are dropped while none is.
     const connection: Connection = { send: null, close: null };
+    // A direct link outlives the socket too: its bytes never use it.
+    const fileHandler = new FileHandler({
+        send: (frame) => connection.send?.(frame), fileAccessAllowed, transfersSupported: isDirectLinkSupported,
+    });
+    const directLinkHandler = new DirectLinkHandler({
+        send: (frame) => connection.send?.(frame),
+        links: new DirectLinks({
+            library: loadDirectLinkLibrary,
+            sendCandidate: (candidate) => connection.send?.(candidateEvent(candidate)),
+            bindChannel: (label, port) => fileHandler.bindTransferChannel(label, port),
+        }),
+    });
     const context: RunContext = {
         wsUrl: buildDeviceAgentWsUrl(manage),
         server,
@@ -294,7 +327,8 @@ export function startDeviceAgent(token: string, manage?: string, options: Device
             readShellContexts: processTableReader(),
             resolvedHome: resolvedHomeDirectory(),
         }),
-        fileHandler: new FileHandler({ send: (frame) => connection.send?.(frame), fileAccessAllowed }),
+        fileHandler,
+        directLinkHandler,
         connection,
         reporter,
         writeIdentity: options.writeIdentity ?? writeDeviceIdentity,
@@ -364,8 +398,10 @@ async function runLoop(context: RunContext): Promise<DeviceAgentEnd> {
     }
 
     // Stopped for good: stopped, revoked, or refused. This, and the process dying, are the only ways a
-    // shell ends from this side.
+    // shell ends from this side. The same holds for a direct link and the transfers on it.
     context.terminalHandler.closeAll();
+    context.fileHandler.endTransfers();
+    context.directLinkHandler.closeAll();
     return { error: state.error, welcomed: state.welcomed };
 }
 
@@ -379,7 +415,9 @@ function fail(context: RunContext, error: DeviceAgentError): Outcome {
 }
 
 function connectOnce(context: RunContext): Promise<Outcome> {
-    const { identity, reconnectPolicy, terminalHandler, fileHandler, connection, reporter, state, options } = context;
+    const {
+        identity, reconnectPolicy, terminalHandler, fileHandler, directLinkHandler, connection, reporter, state, options,
+    } = context;
     return new Promise<Outcome>((resolve) => {
         const ws = new WebSocket(context.wsUrl, { headers: { [TOKEN_HEADER]: identity.token } });
 
@@ -510,6 +548,9 @@ function connectOnce(context: RunContext): Promise<Outcome> {
             terminalHandler.resumeAll();
             fileHandler.configure(welcome.file_manager_enabled, welcome.max_frame_bytes,
                 welcome.file_max_concurrent_operations, welcome.file_max_queued_operations);
+            fileHandler.configureTransfers(welcome.file_transfer_enabled, welcome.file_transfer_window_bytes,
+                welcome.file_max_concurrent_transfers);
+            directLinkHandler.configure(welcome.direct_link_enabled, welcome.direct_max_links);
             startHeartbeat(welcome.heartbeat_interval_seconds);
             startPongWatchdog(welcome.heartbeat_interval_seconds);
 
@@ -535,6 +576,11 @@ function connectOnce(context: RunContext): Promise<Outcome> {
             if (envelope.ch === CHANNEL_FILE) {
                 // Answers on whichever socket is live when the read finishes. Never throws.
                 void fileHandler.handle(envelope);
+                return;
+            }
+            if (envelope.ch === CHANNEL_DIRECT) {
+                // Answers on whichever socket is live when the library has written its answer. Never throws.
+                void directLinkHandler.handle(envelope);
                 return;
             }
             if (envelope.ch === CHANNEL_TUNNEL) {

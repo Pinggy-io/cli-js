@@ -603,6 +603,10 @@ The daemon's run differs from the foreground one in 3 dependencies, passed throu
 | `src/devices/terminal/ptySession.ts` | Lazy `node-pty` load, `isTerminalSupported()` (false unless the addon loads and, on macOS, `spawn-helper` can be exec'd), `spawnPty()`, the `spawn-helper` execute-bit repair, `signalForeground()` to the tty's foreground process group |
 | `src/devices/terminal/nodePtyRuntime.ts` | `resolveNodePtyRoot()`: where `node-pty` loads from. Unpacks it onto real disk inside a `pkg` binary or an Electron `.asar` archive, into a directory named by the addon's hash. `hasExecutableSpawnHelper()`, true off macOS |
 | `src/devices/terminal/shellAllowlist.ts` | `resolveShell()`: exact match against `/etc/shells`, or `powershell.exe` and `cmd.exe` on Windows |
+| `src/devices/directLink/direct_schema.ts` | `direct` channel ops, zod schemas for `offer` and `candidate`, the SDP and candidate size caps, refusal codes |
+| `src/devices/directLink/directLinkRuntime.ts` | Lazy `node-datachannel` load, `isDirectLinkSupported()` |
+| `src/devices/directLink/directLinks.ts` | `DirectLinks`: 1 peer connection per `direct_link_id`. The answer, candidates both ways, early candidates held, the 60 s idle close, each data channel handed to the file handler by its label. `libraryIceServers()` |
+| `src/devices/directLink/directLinkHandler.ts` | `DirectLinkHandler`: `ch: "direct"` frames, switched on and capped by `welcome` |
 | `src/cli/subcommand/handlers/deviceCommand.ts` | The `login`, `connect`, `stop`, `status`, `remove` verbs, `--foreground` and `--files`. `refuseDevicesSpelling()` for the old spelling. `handleAutostart()` for `pinggy autostart` |
 | `src/utils/helpMessages.ts` | `printDeviceHelp()`, `printAutostartHelp()` |
 
@@ -656,7 +660,7 @@ On each `welcome` the agent prints "Connected as device <id>", then the owner's 
 
 After each `welcome` the agent sends `device/info` once, then starts `startMetricsReporting()`: 1 `device/metrics` frame at once, then 1 every `stats_interval_seconds`. Both timers stop when the socket settles, and a reading still sampling at that moment is dropped rather than sent late.
 
-The collectors use Node's `os` module and nothing else. `systeminformation` and `node-os-utils` are out: a native addon may not load in the `node20` pkg binary. `node-pty` is the 1 exception, because nothing built in allocates a pty.
+The collectors use Node's `os` module and nothing else. `systeminformation` and `node-os-utils` are out: a native addon may not load in the `node20` pkg binary. `node-pty` and `node-datachannel` are the 2 exceptions, because nothing built in allocates a pty or speaks WebRTC.
 
 - `arch` is `os.machine()` (`x86_64`, `arm64`), not `os.arch()` (`x64`), so it matches `uname`.
 
@@ -777,6 +781,17 @@ Not `pkg`'s own cache. `pkg` already unpacks the addon to `~/.cache/pkg/<hash>/`
 
 Measured on `macos-arm64` and `macos-x64`, and on `linux-arm64` in Docker: Debian 12 and 13, AlmaLinux 9, Ubuntu 22.04 and Ubuntu 26.04. A `linux-x64` `pty.node` from `build_node_pty_linux.sh` loads and runs a shell on Ubuntu 24.04. The `device-agent-terminal` e2e case opens a shell and runs 1 command on all 6 CI platforms.
 
+### Direct links and file transfers
+
+A download or an upload moves its bytes on a WebRTC data channel between the tab and this machine. The dashboard socket carries the setup only. The file manager side, the channel protocol and the refusal codes are in `docs/pinggy-devices/cli.md` in `pinggy_backend`.
+
+- **`direct_link` and `file_transfer` are advertised only when `node-datachannel` loads**, as `terminal` is with `node-pty`: `buildCapabilities(..., isDirectLinkSupported())`. `welcome` carries `direct_link_enabled`, `direct_max_links`, `file_transfer_enabled`, `file_transfer_window_bytes` and `file_max_concurrent_transfers`. An older dashboard sends none of them, and the agent then refuses every offer and every transfer.
+- **1 link per tab and device.** A `direct/offer` request `{direct_link_id, sdp, ice_servers}` answers `{sdp}`. `direct/candidate` events go both ways. The dashboard does not keep frame order across its nodes, so a candidate can arrive before its offer: up to 16 links, 64 candidates each, wait 30 s for it. A link with no open channel closes after 60 s.
+- **TURN servers go to the library as objects.** The dashboard's TURN username holds a `:`, which the library's `turn:user:pass@host` string cannot carry. `libraryIceServers()` converts each entry.
+- **1 channel per transfer.** `file/download` and `file/upload` answer a `transfer_id`. The tab opens a channel labelled with that id within 30 s (`FileTransferRegistry`). The agent closes a channel whose label names no waiting transfer.
+- **The library stops when the run ends.** `DirectLinks.closeAll()` calls its `cleanup()`, or its threads keep the process alive.
+- **The pkg binary carries the addon through `pkg.assets`.** `node-datachannel` picks its platform package (`@node-datachannel/darwin-arm64` and so on) by a name it computes at runtime, which pkg cannot follow. `scripts/check_linux_addons.js` fails a Linux build without it.
+
 ### Outcomes
 
 `connectOnce()` resolves `"retry"` or `"terminal"`. The run's loop retries on the first and ends on the second. A terminal outcome ends the run with a `DeviceAgentError`: `unauthorized`, `handshake_refused`, the disconnect reason (`revoked`, `deleted`, `replaced`), or `disconnected` for any other. A verify run (`verifyOnly`) makes 1 attempt and ends with `not_connected` when it gets no `welcome`.
@@ -806,7 +821,7 @@ Retry sleeps an exponential backoff with full jitter: 1 s doubling to a 60 s cap
  "server": "dashboard.pinggy.io", "enrolled_at": "2026-09-05T09:22:10Z", "file_manager": true}
 ```
 
-**`file_manager` is the answer to the file access question**, "Allow file access from the Pinggy dashboard? Your account can browse, copy, move and delete this machine's files from the browser. [Y/n]" (`src/devices/fileAccess.ts`). `connect`, `start` and `login` ask it once per device token, in a terminal, before the agent starts. Only an answer that starts with `n` means no. `--files on|off` answers it with no question, and any other value exits 1. With no terminal, nothing is asked or saved, and absent counts as allowed, so the next run in a terminal asks. For the token `device.json` holds, the answer is written at once. A new token's answer rides on the run (`DeviceAgentOptions.fileManager`): the verify of a background `connect`, or the foreground run, writes it with the token at `welcome`. Ctrl+C at the question changes nothing in `connect`. In `login`, after the sign-in, it keeps the new credential with no answer and runs no agent. `device status` prints `Files on`, `Files off` or `Files on, not asked yet`.
+**`file_manager` is the answer to the file access question**, "Allow file access from the Pinggy dashboard? Your account can browse, download, upload, copy, move and delete this machine's files from the browser. [Y/n]" (`src/devices/fileAccess.ts`). `connect`, `start` and `login` ask it once per device token, in a terminal, before the agent starts. Only an answer that starts with `n` means no. `--files on|off` answers it with no question, and any other value exits 1. With no terminal, nothing is asked or saved, and absent counts as allowed, so the next run in a terminal asks. For the token `device.json` holds, the answer is written at once. A new token's answer rides on the run (`DeviceAgentOptions.fileManager`): the verify of a background `connect`, or the foreground run, writes it with the token at `welcome`. Ctrl+C at the question changes nothing in `connect`. In `login`, after the sign-in, it keeps the new credential with no answer and runs no agent. `device status` prints `Files on`, `Files off` or `Files on, not asked yet`.
 
 The file handler reads the answer on every request (`fileAccessAllowed()`) and refuses with `file_access_off` while it is no, after the `file_manager_disabled` check. `file_manager` stays in `hello`'s capabilities, and the dashboard passes the agent's code and message to the tab. A new answer applies to the next request with no restart, so open terminals stay open. A run copies `device.json` at start and rewrites it on every `welcome`: `identityForRun()` drops the stored `file_manager` from that copy, and `writeDeviceIdentity()` keeps the one on disk for the same token when the identity it writes has none. Without both, a `--files off` given while the agent runs turns back on at the next reconnect.
 

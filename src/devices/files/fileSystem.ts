@@ -148,6 +148,38 @@ export const machineFileSystemCopier: FileSystemCopier = {
     },
 };
 
+/**
+ * The filesystem calls a download and an upload make: copy's, and the 5 below. A test swaps in a fake to slow, fail or
+ * reshape 1 of them.
+ */
+export interface FileSystemTransferrer extends FileSystemCopier {
+    /** Resolves when the agent's user has `mode` (`fs.constants.R_OK` and so on) on `target`. */
+    access(target: string, mode: number): Promise<void>;
+    /** The open file's own stats: a download compares them with the ones it started from. */
+    fstat(handle: fs.promises.FileHandle): Promise<fs.BigIntStats>;
+    /** Reads up to `length` bytes at `position` into the start of `buffer`. 0 past the end of the file. */
+    readAt(handle: fs.promises.FileHandle, buffer: Buffer, length: number, position: number): Promise<number>;
+    /** An empty folder. */
+    rmdir(target: string): Promise<void>;
+    /**
+     * A new file an upload fills, with the agent's user's usual bits: 0o666 less the umask, as any program's new file.
+     * `EEXIST` when the name is taken.
+     */
+    createUploadedFile(target: string): Promise<fs.promises.FileHandle>;
+}
+
+/** What the OS narrows by the umask: 0o644 under the usual 022. */
+const UPLOADED_FILE_MODE = 0o666;
+
+export const machineFileSystemTransferrer: FileSystemTransferrer = {
+    ...machineFileSystemCopier,
+    access: (target, mode) => fs.promises.access(target, mode),
+    fstat: (handle) => handle.stat({ bigint: true }),
+    readAt: async (handle, buffer, length, position) => (await handle.read(buffer, 0, length, position)).bytesRead,
+    rmdir: (target) => fs.promises.rmdir(target),
+    createUploadedFile: (target) => fs.promises.open(target, CREATE_ONLY_IF_FREE, UPLOADED_FILE_MODE),
+};
+
 export const HIDDEN_NAME_PREFIX = ".";
 const MILLIS_PER_SECOND = 1000;
 

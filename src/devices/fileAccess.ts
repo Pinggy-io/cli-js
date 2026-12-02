@@ -9,10 +9,13 @@ import { Prompter, isInteractiveTerminal, terminalPrompter } from "./login/promp
  * it once per device token, when a person can type. `--files on|off` answers it without the question. With no
  * terminal, nothing is asked or saved, and file access stays on. The agent reads the answer on every file request,
  * so a new answer reaches a running agent with no restart.
+ *
+ * The question names downloads and uploads since they arrived. A yes given to the earlier text, which did not, covers
+ * them too: the browser terminal already reads every file for the same account, so nothing asks again.
  */
 
-export const FILE_ACCESS_QUESTION = "Allow file access from the Pinggy dashboard? Your account can browse, copy, "
-    + "move and delete this machine's files from the browser. [Y/n] ";
+export const FILE_ACCESS_QUESTION = "Allow file access from the Pinggy dashboard? Your account can browse, download, "
+    + "upload, copy, move and delete this machine's files from the browser. [Y/n] ";
 
 export const INVALID_FILES_FLAG_MESSAGE = "--files takes on or off.";
 
