@@ -13,7 +13,7 @@ import {
 import { FileSystemTransferrer, machineFileSystemTransferrer } from '../devices/files/fileSystem.js';
 import { FakeTransferPort } from './helpers/fakeTransferPort.js';
 import {
-    MAX_TRANSFERS, endAllTransfers, errorOf, openChannel, transferHandler,
+    MAX_TRANSFERS, WINDOW_BYTES, endAllTransfers, errorOf, openChannel, transferHandler,
 } from './helpers/transferHandler.js';
 
 /**
@@ -106,7 +106,8 @@ describe('a file', () => {
         const target = writeFile('demo.mp4', contents);
         const { answer, port } = await download(transferHandler(), [target]);
         expect(answer).toEqual({
-            transfer_id: expect.stringMatching(/^ft-[0-9a-f]{32}$/), name: 'demo.mp4.zip', size: contents.length,
+            transfer_id: expect.stringMatching(/^ft-[0-9a-f]{32}$/), window_bytes: WINDOW_BYTES, name: 'demo.mp4.zip',
+            size: contents.length,
             modified_at: Math.floor(fs.statSync(target).mtimeMs / 1000),
         });
         expect(port.binary.every((piece) => piece.length <= 16 * 1024)).toBe(true);
@@ -170,7 +171,7 @@ describe('a folder and several items', () => {
         writeFile('web/css/site.css', 'body{}');
         fs.mkdirSync(path.join(workDir, 'web', 'empty'));
         const { answer, port } = await download(transferHandler(), [path.join(workDir, 'web')]);
-        expect(answer).toEqual({ transfer_id: expect.any(String), name: 'web.zip' });
+        expect(answer).toEqual({ transfer_id: expect.any(String), window_bytes: WINDOW_BYTES, name: 'web.zip' });
         expect(port.messages()[0]).toEqual({ total: { files: 2, bytes: 12 } });
         expect(port.message('done')).toEqual({ bytes: port.bytes().length, skipped: 0 });
         const entries = await entriesOf(port.bytes());
