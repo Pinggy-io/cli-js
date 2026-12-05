@@ -54,6 +54,13 @@ export function isInteractiveTerminal(): boolean {
     return process.stdin.isTTY === true;
 }
 
+const YES_ANSWER = /^y(es)?$/i;
+
+/** True for `y` or `yes` in any case. Anything else, an empty answer included, is no: the `[y/N]` default. */
+export function isYesAnswer(answer: string): boolean {
+    return YES_ANSWER.test(answer.trim());
+}
+
 /** readline rejects a question with this when the user presses Ctrl+C at it. */
 const ABORT_ERROR_NAME = "AbortError";
 

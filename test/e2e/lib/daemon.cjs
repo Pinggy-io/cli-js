@@ -155,6 +155,42 @@ async function ipcRequest(sandbox, method, route, body) {
   return { status: res.status, text, json };
 }
 
+async function waitForPidGone(pid, maxMs) {
+  const deadline = Date.now() + maxMs;
+  while (isPidAlive(pid) && Date.now() < deadline) await sleep(100);
+  return !isPidAlive(pid);
+}
+
+// Runs a `daemon restart` command line and returns the new daemon.json. Throws unless it exits 0, says so, a daemon
+// with another PID runs, and the old daemon has exited.
+async function restartDaemon(binary, sandbox, args, oldPid) {
+  const command = args.join(' ');
+  const res = await runSubcommand(binary, args, { timeoutMs: 30000 });
+  if (res.code !== 0) throw new Error(`${command} exited ${res.code}: ${res.combined.slice(0, 600)}`);
+  if (!/Daemon restarted/.test(res.combined)) {
+    throw new Error(`${command} did not report the restart: ${res.combined.slice(0, 600)}`);
+  }
+  const info = await waitForDaemonInfo(sandbox, 8000);
+  if (!info || info.pid === oldPid) throw new Error(`no new daemon after ${command}: ${JSON.stringify(info)}`);
+  if (!(await waitForPidGone(oldPid, 3000))) throw new Error(`old daemon PID ${oldPid} still alive after ${command}`);
+  return info;
+}
+
+// With a tunnel running, `daemon restart` without -f asks. The runner gives it no terminal, so it must exit
+// non-zero, name -f, and leave the daemon running.
+async function expectRestartRefused(binary, sandbox) {
+  const before = readDaemonInfo(sandbox);
+  const res = await runSubcommand(binary, ['daemon', 'restart']);
+  if (res.code === 0 || !/add -f/.test(res.combined)) {
+    throw new Error(`daemon restart with no terminal should refuse and name -f; exit=${res.code}: `
+      + `${res.combined.slice(0, 600)}`);
+  }
+  const after = readDaemonInfo(sandbox);
+  if (!before || !after || after.pid !== before.pid || !isPidAlive(before.pid)) {
+    throw new Error(`the daemon changed although the restart was refused: ${JSON.stringify(after)}`);
+  }
+}
+
 async function withDaemon(binary, sandbox, fn) {
   sandbox.reset();
   const info = await startDaemon(binary, sandbox);
@@ -175,6 +211,8 @@ module.exports = {
   waitForDaemonGone,
   startDaemon,
   stopDaemon,
+  restartDaemon,
+  expectRestartRefused,
   ipcRequest,
   withDaemon,
   isPidAlive,

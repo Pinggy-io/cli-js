@@ -33,7 +33,7 @@ module.exports = {
       if (!/different Pinggy CLI version/i.test(psOut) || !/daemon IPC v0/.test(psOut)) {
         throw new Error(`ps did not report IPC mismatch for legacy daemon.json; got: ${psOut.slice(0, 400)}`);
       }
-      if (!/pinggy daemon stop/.test(psOut)) {
+      if (!/pinggy daemon restart/.test(psOut)) {
         throw new Error(`ps mismatch message lacks the fix hint; got: ${psOut.slice(0, 400)}`);
       }
       if (!fs.existsSync(sandbox.daemonJsonPath())) {
@@ -52,6 +52,17 @@ module.exports = {
       const statusOut = stripAnsi(status.combined);
       if (!/IPC:\s*v9999/.test(statusOut) || !/Warning:/.test(statusOut)) {
         throw new Error(`daemon status should show IPC version and a mismatch warning; got: ${statusOut.slice(0, 500)}`);
+      }
+
+      // The Pinggy app owns this daemon: restart refuses before it reaches it, even with -f.
+      writeInfo({ host: 'app' });
+      const restart = await runSubcommand(['daemon', 'restart', '-f']);
+      const restartOut = stripAnsi(restart.combined);
+      if (restart.code === 0 || !/Restart the Pinggy app/.test(restartOut)) {
+        throw new Error(`daemon restart should refuse an app daemon; exit=${restart.code} out: ${restartOut.slice(0, 400)}`);
+      }
+      if (!fs.existsSync(sandbox.daemonJsonPath())) {
+        throw new Error('daemon.json was removed although restart refused the app daemon');
       }
     } finally {
       try { holder.kill('SIGKILL'); } catch {}

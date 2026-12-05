@@ -206,6 +206,14 @@ pinggy daemon stop
 ```
 Stops every running tunnel and shuts the daemon down cleanly.
 
+### Restart the daemon
+```bash
+pinggy daemon restart
+```
+Stops the daemon as `daemon stop` does, then starts a new one from the installed version. Run it after an update, so the daemon runs the new version. Every tunnel stops. Auto-start tunnels and the device agent start again. Tunnels started with `-b` or from the dashboard stay stopped.
+
+When a tunnel or the device agent runs, it lists each tunnel and whether it starts again, then asks. `-f` restarts without asking. With no terminal, it needs `-f`. When systemd or launchd runs the daemon, the new daemon starts through the same service. With no daemon running, it starts one.
+
 ### Show daemon status
 ```bash
 pinggy daemon status
@@ -290,7 +298,7 @@ The first line is the device's state:
 | `running, connecting` or `running, reconnecting` | The agent runs in the daemon and is dialling the dashboard |
 | `running, with --foreground in another terminal` | Another terminal runs `pinggy device connect --foreground` |
 | `stopped` | No agent runs. `pinggy device start` or `pinggy device connect` starts it |
-| `unknown` | A daemon runs but does not answer, for example after an update. `pinggy daemon stop` fixes it, and stops all running tunnels |
+| `unknown` | A daemon runs but does not answer, for example after an update. `pinggy daemon restart` fixes it, and stops all running tunnels |
 
 Then it prints the device id, server, masked token, and enrolment time from the local file. It asks the running daemon about its agent and never starts one. It contacts no server.
 

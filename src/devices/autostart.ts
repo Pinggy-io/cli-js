@@ -16,7 +16,7 @@ import {
 } from "../daemon/lifecycle/serviceInstaller.js";
 import { BackgroundAgentDependencies, isAgentRunning, readBackgroundAgent } from "./backgroundAgent.js";
 import { foregroundAgentRefusal } from "./foregroundAgent.js";
-import { EXIT_FAILED, EXIT_OK } from "./login/deviceLogin.js";
+import { EXIT_FAILED, EXIT_OK } from "../utils/exitCodes.js";
 import { Prompter, isCtrlCAtPrompt, isInteractiveTerminal, terminalPrompter } from "./login/prompts.js";
 
 export const AutostartVerb = {
