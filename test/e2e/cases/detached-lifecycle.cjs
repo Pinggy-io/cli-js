@@ -1,11 +1,11 @@
 const fs = require('fs');
 const {
-  sandbox, runSubcommand, startDaemon, stopDaemon, ipcRequest, readDaemonState, withEcho, fetchJson,
-  waitForTunnelByName, sleep,
+  sandbox, runSubcommand, startDaemon, stopDaemon, restartDaemon, expectRestartRefused, ipcRequest, readDaemonInfo,
+  readDaemonState, withEcho, fetchJson, waitForTunnelByName, sleep,
 } = require('../lib/framework.cjs');
 
-// 1 daemon and 1 detached tunnel go through what 4 separate cases test: start-background,
-// detached-survives-cli-exit, restart and clean-shutdown-clears-state. Those run in the `full`
+// 1 daemon and 1 detached tunnel go through what 5 separate cases test: start-background,
+// detached-survives-cli-exit, restart, daemon-restart and clean-shutdown-clears-state. Those run in the `full`
 // suite. When this case fails, run the one named in the error to narrow it down.
 const NAME = 'lifecfg';
 const GRACE_MS = 5000;
@@ -13,6 +13,14 @@ const PAST_GRACE_MS = GRACE_MS + 3000;
 
 function fail(separateCase, message) {
   throw new Error(`[${separateCase}] ${message}`);
+}
+
+async function tagged(separateCase, promise) {
+  try {
+    return await promise;
+  } catch (err) {
+    fail(separateCase, err.message);
+  }
 }
 
 async function run(separateCase, args, options) {
@@ -84,6 +92,22 @@ async function restart(configIdBefore) {
   return url;
 }
 
+// The tunnel runs, so with no terminal a restart refuses without -f. With -f, once the config is auto-start, the
+// tunnel starts again in the new daemon under the same config.
+async function daemonRestart(configIdBefore) {
+  await tagged('daemon-restart', expectRestartRefused());
+  await run('daemon-restart', ['config', 'auto', NAME]);
+  await tagged('daemon-restart', restartDaemon(['daemon', 'restart', '-f'], readDaemonInfo().pid));
+  const after = await waitForTunnelByName(NAME, { maxMs: 30000 });
+  if (!after) fail('daemon-restart', 'the auto-start tunnel did not start again after the daemon restart');
+  if (after.tunnelconfig.configId !== configIdBefore) {
+    fail('daemon-restart', `configId changed: ${configIdBefore} -> ${after.tunnelconfig.configId}`);
+  }
+  const url = httpsUrl(after.remoteurls);
+  if (!url) fail('daemon-restart', `no https URL after the daemon restart: ${JSON.stringify(after.remoteurls)}`);
+  return url;
+}
+
 // No CLI holds the tunnel, so a foreground tunnel would be gone by now.
 async function checkSurvivesGrace(startedAtMillis, url) {
   const remaining = startedAtMillis + PAST_GRACE_MS - Date.now();
@@ -122,6 +146,7 @@ module.exports = {
         const urlAfterRestart = await restart(configId);
         await expectEcho('restart', urlAfterRestart);
         await checkSurvivesGrace(startedAtMillis, urlAfterRestart);
+        await expectEcho('daemon-restart', await daemonRestart(configId));
         await stopTunnel();
       } finally {
         await stopDaemon();

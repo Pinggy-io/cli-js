@@ -5,7 +5,7 @@ import { BackgroundAgentDependencies } from '../devices/backgroundAgent.js';
 import { ForegroundAgentRecord } from '../devices/foregroundAgent.js';
 import { DeviceIdentity } from '../devices/deviceIdentity.js';
 import { DaemonHost, DeviceAgentState, DeviceAgentStatus, IPC_VERSION } from '../daemon/ipc/ipcRoutes.js';
-import { EXIT_FAILED, EXIT_OK } from '../devices/login/deviceLogin.js';
+import { EXIT_FAILED, EXIT_OK } from '../utils/exitCodes.js';
 import { plain } from './helpers/fakeDashboard.js';
 import { FakeBootEntryOptions, fakeBootEntry } from './helpers/fakeBootEntry.js';
 

@@ -1,5 +1,5 @@
 /**
- * Daemon subcommand handlers (lifecycle only).
+ * Daemon subcommand handlers (lifecycle only): start, stop, restart, status.
  *
  * Accessible via `pinggy daemon <verb>` or `pinggy d <verb>`.
  *
@@ -15,6 +15,10 @@ import { DaemonHost } from "../../../daemon/ipc/ipcRoutes.js";
 import { AUTOSTART_OFF_COMMAND, AUTOSTART_ON_COMMAND } from "../../../daemon/lifecycle/serviceInstaller.js";
 import { printDaemonHelp } from "../../../utils/helpMessages.js";
 import { errorMessage } from "../../../utils/util.js";
+import { exitUnlessOk } from "../../../utils/exitCodes.js";
+import { parseCliArgs } from "../../../utils/parseArgs.js";
+import { cliOptions } from "../../options.js";
+import { machineDaemonRestartDependencies, runDaemonRestart } from "./daemonRestart.js";
 import {
     describeAgentForDaemonStatus, isAgentRunning, machineBackgroundAgentDependencies, readBackgroundAgent,
 } from "../../../devices/backgroundAgent.js";
@@ -48,6 +52,10 @@ export async function handleDaemon(args: string[]): Promise<void> {
 
         case "stop":
             await handleDaemonStop();
+            return;
+
+        case "restart":
+            await handleDaemonRestart(args.slice(1));
             return;
 
         case "status":
@@ -123,6 +131,19 @@ async function handleDaemonStop(): Promise<void> {
     } else {
         CLIPrinter.error(result.error);
     }
+}
+
+/** `-f` skips the question. With no daemon there is nothing to stop, so it starts one. */
+async function handleDaemonRestart(flagArgs: string[]): Promise<void> {
+    const { values } = parseCliArgs(cliOptions, flagArgs);
+    const info = getDaemonInfo();
+    if (!info) {
+        CLIPrinter.print(pico.yellow("No daemon is running."));
+        await handleDaemonStart();
+        return;
+    }
+    exitUnlessOk(await runDaemonRestart(info, { skipConfirmation: Boolean(values.force) },
+        machineDaemonRestartDependencies()));
 }
 
 async function handleDaemonStatus(): Promise<void> {

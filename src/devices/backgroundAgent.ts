@@ -12,7 +12,7 @@ import { DaemonHost, DeviceAgentState, DeviceAgentStatus } from "../daemon/ipc/i
 import { DeviceIdentity, readDeviceIdentity } from "./deviceIdentity.js";
 import { DEFAULT_SERVER, DeviceAgentEnd, startDeviceAgent } from "./deviceAgent.js";
 import { DeviceAgentReporter, printDeviceUrl, printingReporter } from "./deviceAgentReporter.js";
-import { EXIT_FAILED, EXIT_OK } from "./login/deviceLogin.js";
+import { EXIT_FAILED, EXIT_OK } from "../utils/exitCodes.js";
 import { ForegroundAgentRecord, readForegroundAgent } from "./foregroundAgent.js";
 
 /**

@@ -14,11 +14,9 @@ import {
     ForegroundAgentRecord, ForegroundStopDependencies, machineForegroundStopDependencies,
     stopForegroundAgentBeforeRemove,
 } from "./foregroundAgent.js";
-import { Prompter, isInteractiveTerminal, terminalPrompter } from "./login/prompts.js";
-import { EXIT_FAILED, EXIT_OK } from "./login/deviceLogin.js";
+import { Prompter, isInteractiveTerminal, isYesAnswer, terminalPrompter } from "./login/prompts.js";
+import { EXIT_FAILED, EXIT_OK } from "../utils/exitCodes.js";
 import CLIPrinter from "../utils/printer.js";
-
-const YES_ANSWER = /^y(es)?$/i;
 
 const NO_TERMINAL_MESSAGE = "pinggy device remove asks before it removes the device. "
     + "Run it in a terminal, or add -f to remove without asking.";
@@ -105,7 +103,7 @@ async function confirmed(options: DeviceRemoveOptions, dependencies: DeviceRemov
         return true;
     }
     const answer = await dependencies.prompter.ask("Remove this device from this machine? [y/N] ");
-    return YES_ANSWER.test(answer.trim());
+    return isYesAnswer(answer);
 }
 
 /** @returns the process exit code */

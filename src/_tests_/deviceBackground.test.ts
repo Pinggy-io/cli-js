@@ -15,7 +15,7 @@ import {
     DaemonHost, DeviceAgentState, DeviceAgentStatus, IPC_VERSION,
 } from '../daemon/ipc/ipcRoutes.js';
 import { ErrorCode } from '../types.js';
-import { EXIT_FAILED, EXIT_OK } from '../devices/login/deviceLogin.js';
+import { EXIT_FAILED, EXIT_OK } from '../utils/exitCodes.js';
 import { plain } from './helpers/fakeDashboard.js';
 import { FakeBootEntryOptions, fakeBootEntry } from './helpers/fakeBootEntry.js';
 
