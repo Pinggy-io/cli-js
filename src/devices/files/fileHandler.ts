@@ -2,25 +2,33 @@ import { logger } from "../../logger.js";
 import { Envelope, event, response } from "../envelope.js";
 import {
     CHANNEL_FILE, ERROR_FILE_ACCESS_OFF, ERROR_FILE_BUSY, ERROR_FILE_MANAGER_DISABLED, ERROR_FILE_OPERATION_FAILED,
-    ERROR_FILE_TIMEOUT, ERROR_INVALID_PAYLOAD,
+    ERROR_FILE_TIMEOUT, ERROR_FILE_TRANSFER_DISABLED, ERROR_INVALID_PAYLOAD,
     ERROR_UNSUPPORTED_OP, FileCopyRequest, FileCopyRequestSchema, FileCopyResult, FileDeleteRequest,
-    FileDeleteRequestSchema, FileDeleteResult, FileError, FileListRequestSchema, FileListResult,
-    FileMkdirRequestSchema, FileMkdirResult, FileProgress, FileQueuedProgress, FileStatRequestSchema, FileStatResult,
-    OP_COPY, OP_DELETE, OP_LIST, OP_MKDIR, OP_MOVE, OP_PROGRESS, OP_STAT, fileError,
+    FileDeleteRequestSchema, FileDeleteResult, FileDownloadRequestSchema, FileDownloadResult, FileError,
+    FileListRequestSchema, FileListResult, FileMkdirRequestSchema, FileMkdirResult, FileProgress, FileQueuedProgress,
+    FileStatRequestSchema, FileStatResult, FileUploadRequestSchema, FileUploadResult, OP_COPY, OP_DELETE, OP_DOWNLOAD,
+    OP_LIST, OP_MKDIR, OP_MOVE, OP_PROGRESS, OP_STAT, OP_UPLOAD, fileError,
 } from "./file_schema.js";
-import { FileCallGate, gatedCopier, gatedMaker, gatedReader, gatedRemover } from "./fileCallGate.js";
+import {
+    FileCallGate, gatedCopier, gatedMaker, gatedReader, gatedRemover, gatedTransferrer,
+} from "./fileCallGate.js";
 import { CopyDependencies, prepareCopy, randomHiddenNameSuffix, runCopy } from "./fileCopy.js";
 import { DeleteDependencies, prepareDelete, runDelete } from "./fileDelete.js";
+import { DownloadDependencies, prepareDownload, releaseDownload, runDownload } from "./fileDownload.js";
 import { listFolder } from "./fileList.js";
 import { makeFolder } from "./fileMkdir.js";
 import { moveProgress, prepareMove, runMove } from "./fileMove.js";
+import { PromisedSpace } from "./filePromisedSpace.js";
 import { ProtectedSources, machineProtectedSources } from "./fileProtectedPaths.js";
 import { statPath } from "./fileStat.js";
 import {
-    FileSystemCopier, FileSystemDependencies, FileSystemMaker, FileSystemRemover, errorCodeOf,
+    FileSystemCopier, FileSystemDependencies, FileSystemMaker, FileSystemRemover, FileSystemTransferrer, errorCodeOf,
     machineFileSystemCopier, machineFileSystemDependencies, machineFileSystemMaker, machineFileSystemRemover,
-    withTimeout,
+    machineFileSystemTransferrer, withTimeout,
 } from "./fileSystem.js";
+import { FileTransferChannel, TransferChannelPort } from "./fileTransferChannel.js";
+import { FileTransferRegistry } from "./fileTransferRegistry.js";
+import { UploadDependencies, discardUpload, prepareUpload, runUpload } from "./fileUpload.js";
 
 /**
  * The `file` channel: `list`, `stat`, `delete`, `mkdir`, `copy` and `move`. Answers every request on its own id and
@@ -57,6 +65,14 @@ import {
  * A `mkdir` is 1 call with {@link DEFAULT_MKDIR_TIMEOUT_MILLIS}, and takes no slot: a running delete and those
  * waiting do not block it.
  *
+ * A `download` or an `upload` is approved here and answered with a `transfer_id`. Its bytes then travel on the data
+ * channel the tab opens with that label on its direct link (`directLink/`), never through the dashboard. Transfers
+ * have their own `file_max_concurrent_transfers` slots from the last `welcome`, and no queue: past them, `file_busy`
+ * at once. A slot is held from the answer to the transfer's end, or for the 30 s an unused id waits for its channel
+ * (`fileTransferRegistry.ts`). Each filesystem call of a transfer gets {@link DEFAULT_TRANSFER_CALL_TIMEOUT_MILLIS}.
+ * Off until a `welcome` says `file_transfer_enabled: true` with a window, and on a device where the direct link
+ * library loads. A running transfer finishes when file access is turned off: the next request is refused.
+ *
  * Every filesystem call of every op goes through 1 {@link FileCallGate} of {@link DEFAULT_FILE_CALL_PLACES}
  * places, so the file manager holds at most 2 of Node's 4 worker threads however many drives hang.
  *
@@ -67,6 +83,7 @@ const DEFAULT_READ_TIMEOUT_MILLIS = 20_000;
 const DEFAULT_DELETE_CALL_TIMEOUT_MILLIS = 20_000;
 const DEFAULT_MKDIR_TIMEOUT_MILLIS = 20_000;
 const DEFAULT_COPY_CALL_TIMEOUT_MILLIS = 20_000;
+const DEFAULT_TRANSFER_CALL_TIMEOUT_MILLIS = 20_000;
 /** 2 of Node's 4 worker threads, so DNS lookups, config and log writes keep the other 2. */
 const DEFAULT_FILE_CALL_PLACES = 2;
 const MILLIS_PER_SECOND = 1000;
@@ -84,9 +101,15 @@ const OUTCOME_ANSWERED = "answered";
 const FILE_ACCESS_OFF_MESSAGE = "File access is off on this device. To allow it, run on the device: "
     + "pinggy device connect --files on";
 
-type FileResult = FileListResult | FileStatResult | FileDeleteResult | FileMkdirResult | FileCopyResult;
+const OUTCOME_DONE = "done";
+/** No channel came for the id in time. */
+const OUTCOME_EXPIRED = "expired";
 
-const HANDLED_OPS: ReadonlySet<string> = new Set([OP_LIST, OP_STAT, OP_DELETE, OP_MKDIR, OP_COPY, OP_MOVE]);
+type FileResult = FileListResult | FileStatResult | FileDeleteResult | FileMkdirResult | FileCopyResult
+    | FileDownloadResult | FileUploadResult;
+
+const HANDLED_OPS: ReadonlySet<string> = new Set([OP_LIST, OP_STAT, OP_DELETE, OP_MKDIR, OP_COPY, OP_MOVE,
+    OP_DOWNLOAD, OP_UPLOAD]);
 
 /** A copy, a move or a delete waiting for a slot. */
 interface WaitingOperation {
@@ -111,6 +134,12 @@ export interface FileHandlerDependencies {
     fileCallPlaces?: number;
     /** False while the person on the device says no to file access. Default: allowed. */
     fileAccessAllowed?: () => boolean;
+    transferrer?: FileSystemTransferrer;
+    transferCallTimeoutMillis?: number;
+    /** True where the direct link library loads. Default: no transfers. */
+    transfersSupported?: () => boolean;
+    /** A test's registry, with a short wait or fixed ids. */
+    transferRegistry?: FileTransferRegistry;
 }
 
 export class FileHandler {
@@ -126,6 +155,13 @@ export class FileHandler {
     private readonly gatedRemover: FileSystemRemover;
     private readonly gatedMaker: FileSystemMaker;
     private readonly gatedCopier: FileSystemCopier;
+    private readonly gatedTransferrer: FileSystemTransferrer;
+    private transfersEnabled = false;
+    private transferWindowBytes = 0;
+    private maxConcurrentTransfers = 0;
+    private runningTransfers = 0;
+    private readonly transferRegistry: FileTransferRegistry;
+    private readonly promisedSpace = new PromisedSpace();
 
     constructor(private readonly dependencies: FileHandlerDependencies) {
         const gate = new FileCallGate(dependencies.fileCallPlaces ?? DEFAULT_FILE_CALL_PLACES);
@@ -139,6 +175,9 @@ export class FileHandler {
         this.gatedMaker = gatedMaker(dependencies.maker ?? machineFileSystemMaker, gate, this.mkdirTimeoutMillis());
         this.gatedCopier = gatedCopier(dependencies.copier ?? machineFileSystemCopier, gate,
             this.copyCallTimeoutMillis());
+        this.gatedTransferrer = gatedTransferrer(dependencies.transferrer ?? machineFileSystemTransferrer, gate,
+            dependencies.transferCallTimeoutMillis ?? DEFAULT_TRANSFER_CALL_TIMEOUT_MILLIS);
+        this.transferRegistry = dependencies.transferRegistry ?? new FileTransferRegistry();
     }
 
     /**
@@ -154,6 +193,31 @@ export class FileHandler {
         this.maxConcurrentOperations = maxConcurrentOperations ?? 0;
         this.maxQueuedOperations = maxQueuedOperations ?? 0;
         this.admitWaiting();
+    }
+
+    /**
+     * From each `welcome`. Without `file_transfer_enabled: true` or a window, every `download` and `upload` answers
+     * `file_transfer_disabled`. Without `file_max_concurrent_transfers`, each answers `file_busy`. Running transfers
+     * keep their slots.
+     */
+    configureTransfers(fileTransferEnabled: boolean | undefined, windowBytes?: number,
+                       maxConcurrentTransfers?: number): void {
+        this.transfersEnabled = fileTransferEnabled === true;
+        this.transferWindowBytes = windowBytes ?? 0;
+        this.maxConcurrentTransfers = maxConcurrentTransfers ?? 0;
+    }
+
+    /**
+     * A new data channel on a direct link, inside the library's own callback, so the transfer listens before the first
+     * message. True when its label names a transfer waiting for its channel. False: the link closes it.
+     */
+    bindTransferChannel(label: string, port: TransferChannelPort): boolean {
+        return this.transferRegistry.bind(label, port);
+    }
+
+    /** The agent run ended: every transfer still waiting for its channel lets go of what it holds. */
+    endTransfers(): void {
+        this.transferRegistry.expireAll();
     }
 
     async handle(envelope: Envelope): Promise<void> {
@@ -187,6 +251,10 @@ export class FileHandler {
                 return this.copy(envelope);
             case OP_MOVE:
                 return this.move(envelope);
+            case OP_DOWNLOAD:
+                return this.download(envelope);
+            case OP_UPLOAD:
+                return this.upload(envelope);
             default:
                 return this.delete(envelope);
         }
@@ -244,6 +312,120 @@ export class FileHandler {
             return Promise.resolve(invalidPayload());
         }
         return this.inSlot(envelope, "move", () => this.moveInSlot(envelope, parsed.data));
+    }
+
+    /**
+     * Checks the download, opens a single file, and holds a transfer slot until the channel comes and the zip is sent,
+     * or the id expires unused.
+     */
+    private async download(envelope: Envelope): Promise<FileResult> {
+        const parsed = FileDownloadRequestSchema.safeParse(envelope.payload);
+        if (!parsed.success) {
+            return invalidPayload();
+        }
+        const refusal = this.takeTransferSlot();
+        if (refusal) {
+            return refusal;
+        }
+        const dependencies = this.downloadDependencies();
+        const prepared = await this.guarded(envelope, "download", () => prepareDownload(parsed.data, dependencies));
+        if ("error" in prepared) {
+            this.releaseTransferSlot();
+            return prepared;
+        }
+        const transferId = this.transferRegistry.newTransferId();
+        this.transferRegistry.accept(transferId, {
+            bind: (port) => {
+                const channel = this.transferChannel(port);
+                void runDownload(prepared, channel, dependencies)
+                    .then((outcome) => this.transferEnded(envelope, transferId, outcome));
+            },
+            expire: () => {
+                this.transferEnded(envelope, transferId, OUTCOME_EXPIRED);
+                void releaseDownload(prepared, dependencies.transferrer);
+            },
+        });
+        return { transfer_id: transferId, window_bytes: this.transferWindowBytes, ...prepared.answer };
+    }
+
+    /**
+     * Checks the upload, promises its space and makes its hidden items, and holds a transfer slot until the channel
+     * comes and the upload lands, or the id expires unused.
+     */
+    private async upload(envelope: Envelope): Promise<FileResult> {
+        const parsed = FileUploadRequestSchema.safeParse(envelope.payload);
+        if (!parsed.success) {
+            return invalidPayload();
+        }
+        const refusal = this.takeTransferSlot();
+        if (refusal) {
+            return refusal;
+        }
+        const dependencies = this.uploadDependencies();
+        const transferId = this.transferRegistry.newTransferId();
+        const prepared = await this.guarded(envelope, "upload",
+            () => prepareUpload(parsed.data, transferId, dependencies));
+        if ("error" in prepared) {
+            this.releaseTransferSlot();
+            return prepared;
+        }
+        this.transferRegistry.accept(transferId, {
+            bind: (port) => {
+                const channel = this.transferChannel(port);
+                void runUpload(prepared, channel, dependencies)
+                    .then((outcome) => this.transferEnded(envelope, transferId, outcome));
+            },
+            expire: () => {
+                // Nothing arrived, so the hidden zip is empty: its space and its slot free at once.
+                prepared.promise.release();
+                this.transferEnded(envelope, transferId, OUTCOME_EXPIRED);
+                void discardUpload(prepared, dependencies);
+            },
+        });
+        return { transfer_id: transferId, window_bytes: this.transferWindowBytes };
+    }
+
+    /** `work`'s answer. A bug that throws becomes `file_operation_failed`, not an unhandled rejection. */
+    private async guarded<T>(envelope: Envelope, operation: string, work: () => Promise<T | FileError>):
+        Promise<T | FileError> {
+        try {
+            return await work();
+        } catch (err) {
+            logger.warn(`Device agent file ${operation} stopped`, { id: envelope.id, code: errorCodeOf(err) });
+            return fileError(ERROR_FILE_OPERATION_FAILED, `The ${operation} stopped unexpectedly.`);
+        }
+    }
+
+    /**
+     * Null once a transfer slot is held. `file_transfer_disabled` when the last `welcome` or this device allows none,
+     * `file_busy` when every slot is taken. No queue.
+     */
+    private takeTransferSlot(): FileError | null {
+        const supported = this.dependencies.transfersSupported?.() === true;
+        if (!this.transfersEnabled || this.transferWindowBytes <= 0 || !supported) {
+            return fileError(ERROR_FILE_TRANSFER_DISABLED, "Downloads and uploads are off for this device.");
+        }
+        if (this.runningTransfers >= this.maxConcurrentTransfers) {
+            return transfersBusy(this.maxConcurrentTransfers);
+        }
+        this.runningTransfers += 1;
+        return null;
+    }
+
+    private releaseTransferSlot(): void {
+        this.runningTransfers = Math.max(0, this.runningTransfers - 1);
+    }
+
+    private transferChannel(port: TransferChannelPort): FileTransferChannel {
+        return new FileTransferChannel(port, { windowBytes: this.transferWindowBytes });
+    }
+
+    /** Frees the slot and logs the outcome by the request's id and the transfer's. Never a path. */
+    private transferEnded(envelope: Envelope, transferId: string, outcome: string | null): void {
+        this.releaseTransferSlot();
+        logger.debug("Device agent file transfer ended", {
+            op: envelope.op, id: envelope.id, transfer_id: transferId, outcome: outcome ?? OUTCOME_DONE,
+        });
     }
 
     /** Holds 1 slot from {@link takeSlot} to the answer. */
@@ -429,6 +611,14 @@ export class FileHandler {
         };
     }
 
+    private downloadDependencies(): DownloadDependencies {
+        return { transferrer: this.gatedTransferrer, platform: this.fileSystem().platform };
+    }
+
+    private uploadDependencies(): UploadDependencies {
+        return { ...this.copyDependencies(), transferrer: this.gatedTransferrer, promisedSpace: this.promisedSpace };
+    }
+
     private fileSystem(): FileSystemDependencies {
         return this.gatedFileSystem;
     }
@@ -484,6 +674,15 @@ function sameProgress(left: FileProgress, right: FileProgress): boolean {
     return left.items_done === right.items_done && left.files_done === right.files_done
         && left.bytes_done === right.bytes_done && left.files_total === right.files_total
         && left.bytes_total === right.bytes_total && left.current_name === right.current_name;
+}
+
+/** "The device is already running 3 transfers." Without a slot from `welcome`, none runs. */
+function transfersBusy(limit: number): FileError {
+    if (limit <= 0) {
+        return fileError(ERROR_FILE_BUSY, "The dashboard allows no downloads or uploads on this device.");
+    }
+    const noun = limit === 1 ? "transfer" : "transfers";
+    return fileError(ERROR_FILE_BUSY, `The device is already running ${limit} ${noun}.`);
 }
 
 function invalidPayload(): FileError {

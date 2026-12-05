@@ -31,6 +31,16 @@ export const WelcomeSchema = z.object({
     file_max_concurrent_operations: z.number().optional(),
     // Optional: without it nothing waits, and a copy, move or delete past the running limit answers file_busy.
     file_max_queued_operations: z.number().optional(),
+    // Optional: a dashboard that predates direct links sends none of the 5 below, and every offer, download and
+    // upload is refused.
+    direct_link_enabled: z.boolean().optional(),
+    // No default on the agent. Without it, no direct link opens.
+    direct_max_links: z.number().optional(),
+    file_transfer_enabled: z.boolean().optional(),
+    // No default on the agent. Without it, every download and upload answers file_transfer_disabled.
+    file_transfer_window_bytes: z.number().optional(),
+    // No default on the agent. Without it, every download and upload answers file_busy.
+    file_max_concurrent_transfers: z.number().optional(),
     // Optional: a dashboard older than these sends neither, and the agent prints only the device id.
     email: z.string().optional(),
     device_url: z.string().optional(),
