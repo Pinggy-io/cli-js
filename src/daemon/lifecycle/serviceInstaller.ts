@@ -119,7 +119,7 @@ export function serviceInstallRefusal(
 const QUIET: { stdio: StdioOptions } = { stdio: ["ignore", "ignore", "pipe"] };
 
 /** The error text a service tool wrote, without its own "ERROR:" prefix. */
-function toolError(err: unknown): string {
+export function toolError(err: unknown): string {
     const stderr = (err as { stderr?: Buffer | string }).stderr?.toString().trim();
     return stderr ? stderr.replace(/^ERROR:\s*/i, "") : errorMessage(err);
 }
@@ -222,9 +222,8 @@ function installSystemd(program: string): void {
 
     execSync("systemctl --user daemon-reload", QUIET);
     execSync(`systemctl --user enable ${SYSTEMD_SERVICE_NAME}`, QUIET);
-    // start leaves a running unit alone. A daemon that already runs outside systemd keeps daemon.lock, so the
-    // service's daemon exits 0.
-    execSync(`systemctl --user start ${SYSTEMD_SERVICE_NAME}`, QUIET);
+    // A daemon that already runs outside systemd keeps daemon.lock, so the service's daemon exits 0.
+    startDaemonService(DaemonServiceOwner.Systemd);
     logger.info("systemd user service installed", { servicePath });
     enableLinger(os.userInfo().username);
 }
@@ -308,10 +307,15 @@ function launchdUid(): number {
     return process.getuid?.() ?? 501;
 }
 
+/** The Pinggy job in the user's GUI domain, as launchctl names it. */
+function launchdTarget(uid: number): string {
+    return `gui/${uid}/${SERVICE_LABEL}`;
+}
+
 /** True while launchd holds the job. `off` leaves it loaded until sign-out. */
 function launchdJobLoaded(uid: number): boolean {
     try {
-        execFileSync("launchctl", ["print", `gui/${uid}/${SERVICE_LABEL}`], QUIET);
+        execFileSync("launchctl", ["print", launchdTarget(uid)], QUIET);
         return true;
     } catch {
         return false;
@@ -332,7 +336,7 @@ function installLaunchd(program: string): void {
     const uid = launchdUid();
     if (launchdJobLoaded(uid)) {
         try {
-            execFileSync("launchctl", ["kickstart", `gui/${uid}/${SERVICE_LABEL}`], QUIET);
+            startDaemonService(DaemonServiceOwner.Launchd, uid);
         } catch (err) {
             logger.debug("launchctl kickstart failed", { error: toolError(err) });
         }
@@ -528,33 +532,76 @@ function runServiceQuery(command: string, args: string[]): string {
     return execFileSync(command, args, { encoding: "utf-8", timeout: SERVICE_QUERY_TIMEOUT_MILLIS, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
 }
 
+/** The service manager whose process is the daemon. */
+export const DaemonServiceOwner = {
+    Systemd: "systemd",
+    Launchd: "launchd",
+} as const;
+export type DaemonServiceOwner = typeof DaemonServiceOwner[keyof typeof DaemonServiceOwner];
+
 /**
- * The command that restarts this daemon, when a service runs it. A clean stop does not bring a service back
- * (Restart=on-failure, KeepAlive false), so `pinggy daemon stop` would leave the next command to start an unmanaged
- * daemon. The Windows task only runs `pinggy daemon start` and exits, so it never owns the daemon.
+ * The service whose process is this daemon. A clean stop does not bring a service back (Restart=on-failure,
+ * KeepAlive false), so `pinggy daemon restart` starts the next daemon through it. A plain spawn would run that
+ * daemon outside the service. The Windows task only runs `pinggy daemon start` and exits, so it never owns the
+ * daemon.
  *
  * @returns null when no service runs this daemon, or a query fails
  */
-export function serviceRestartInstruction(
+export function daemonServiceOwner(
     info: { pid: number },
     platform: NodeJS.Platform = os.platform(),
     query: ServiceQuery = runServiceQuery,
-    uid: number = process.getuid?.() ?? 501,
-): string | null {
+    uid: number = launchdUid(),
+): DaemonServiceOwner | null {
     try {
         if (platform === "linux") {
             const mainPid = query("systemctl", ["--user", "show", "-p", "MainPID", "--value", SYSTEMD_SERVICE_NAME]).trim();
-            return mainPid === String(info.pid) ? `"systemctl --user restart ${SYSTEMD_SERVICE_NAME}"` : null;
+            return mainPid === String(info.pid) ? DaemonServiceOwner.Systemd : null;
         }
         if (platform === "darwin") {
-            const target = `gui/${uid}/${SERVICE_LABEL}`;
-            const pid = /^\s*pid = (\d+)/m.exec(query("launchctl", ["print", target]))?.[1];
-            return pid === String(info.pid) ? `"launchctl kickstart -k ${target}"` : null;
+            const pid = /^\s*pid = (\d+)/m.exec(query("launchctl", ["print", launchdTarget(uid)]))?.[1];
+            return pid === String(info.pid) ? DaemonServiceOwner.Launchd : null;
         }
     } catch {
         return null;
     }
     return null;
+}
+
+/** Runs a service tool with no output. On failure, the thrown error carries its stderr. */
+export type ServiceCommand = (command: string, args: string[]) => void;
+
+function runServiceCommand(command: string, args: string[]): void {
+    execFileSync(command, args, QUIET);
+}
+
+/**
+ * Starts the daemon through its service. Never restarts one that runs: `systemctl start` leaves a running unit
+ * alone, and `kickstart` without -k starts the job only when it does not run.
+ *
+ * @throws the tool's error, with its stderr (`toolError()` reads it)
+ */
+export function startDaemonService(
+    owner: DaemonServiceOwner,
+    uid: number = launchdUid(),
+    run: ServiceCommand = runServiceCommand,
+): void {
+    if (owner === DaemonServiceOwner.Systemd) {
+        run("systemctl", ["--user", "start", SYSTEMD_SERVICE_NAME]);
+    } else {
+        run("launchctl", ["kickstart", launchdTarget(uid)]);
+    }
+}
+
+/**
+ * Has systemd restart its unit, and returns once the job is queued, before the stop. For a CLI inside the unit's
+ * cgroup, as in a device terminal: systemd kills every process in it when the daemon stops, so that CLI cannot stop
+ * the daemon and then start the next one itself. SIGTERM stops the daemon as `/shutdown` does.
+ *
+ * @throws the tool's error, with its stderr (`toolError()` reads it)
+ */
+export function queueSystemdRestart(run: ServiceCommand = runServiceCommand): void {
+    run("systemctl", ["--user", "restart", "--no-block", SYSTEMD_SERVICE_NAME]);
 }
 
 /**

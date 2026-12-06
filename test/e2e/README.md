@@ -38,7 +38,7 @@ CI runs the same command across 6 platforms in `.github/workflows/e2e-test.yml`,
 | Combined case, `suite: 'ci'` | Separate cases it stands for, `suite: 'full'` |
 |---|---|
 | `http-options` | `headers`, `basic-auth`, `bearer-auth`, `whitelist-allow`, `https-only`, `debugger-ws`, `config-roundtrip` |
-| `detached-lifecycle` | `start-background`, `detached-survives-cli-exit`, `restart`, `clean-shutdown-clears-state` |
+| `detached-lifecycle` | `start-background`, `detached-survives-cli-exit`, `restart`, `daemon-restart`, `clean-shutdown-clears-state` |
 | `detached-pair` | `ps-output`, `reconnect-limit`, `libpinggy-log`, `crash-recovery-detached`, `stop-resolution` |
 
 A combined case starts each error with the separate case to run, such as `[basic-auth]`. Naming a case on the command line runs it whatever its suite:
@@ -56,10 +56,11 @@ A change to a separate case needs the same change in its combined case.
 
 | Case | Verifies |
 |---|---|
-| `daemon-start-stop` | `pinggy daemon start` writes `daemon.json` with a live PID and reachable port. `pinggy daemon stop` removes the file and exits the PID. |
+| `daemon-start-stop` | `pinggy daemon start` writes `daemon.json` with a live PID and reachable port. `pinggy daemon restart` with nothing running asks nothing and starts a daemon with a new PID. `--help` and a word after the verb leave the daemon alone. With `PINGGY_TERMINAL_HOST_PID` set to the daemon's PID, as in a device terminal, the restart goes on in a detached process, which logs to `daemon.log`. `pinggy daemon stop` removes the file and exits the PID. With no daemon, `pinggy daemon restart` starts one. |
+| `daemon-restart` | `full` suite, live tunnels. With 2 tunnels running and no terminal, `daemon restart` exits 1 and names `-f`. With `-f`, the auto-start tunnel starts again under the same config ID, and the detached tunnel that is not auto-start stays stopped |
 | `daemon-status` | `pinggy daemon status` reports PID/port matching `daemon.json` and uptime grows between calls |
 | `daemon-stale-pid` | A pre-existing `daemon.json` with a dead PID is detected and removed on next status query |
-| `daemon-ipc-mismatch` | A live daemon with a missing or foreign `ipcVersion` is refused with a restart hint; `daemon status` shows the warning |
+| `daemon-ipc-mismatch` | A live daemon with a missing or foreign `ipcVersion` is refused with a restart hint; `daemon status` shows the warning. `daemon restart -f` refuses a daemon the Pinggy app runs |
 
 `daemon-version-notice` and `daemon-previous-release` cover a daemon left on an older build. The 2nd one skips unless `PINGGY_E2E_PREVIOUS_BINARY` names the last release's binary.
 
@@ -193,6 +194,8 @@ The `lib/daemon.cjs` module exposes the daemon fixture used by all subcommand-dr
 
 - `startDaemon()` runs `pinggy daemon start` and waits for `daemon.json` to appear with a live PID.
 - `stopDaemon()` runs `pinggy daemon stop`, polls for the PID to exit, and force-kills on timeout.
+- `restartDaemon(args, oldPid, { env, reported })` runs a `daemon restart` command line and returns the new `daemon.json`. It throws unless the command exits 0 and prints `reported`, a daemon with another PID runs, and the old PID exits.
+- `expectRestartRefused()` runs `daemon restart` with no terminal and no `-f`. It throws unless the command exits non-zero, names `-f`, and leaves the daemon running.
 - `runSubcommand(args, opts)` spawns a one-shot CLI invocation, captures stdout/stderr (ANSI-stripped), and returns `{code, stdout, stderr, combined}`.
 - `ipcRequest(method, route, body)` is a tiny fetch wrapper bound to the daemon's HTTP port. Used by the `ipc-*` cases.
 - `readDaemonInfo()`, `readDaemonState()`, `readDaemonConfig()` parse the JSON files the daemon writes.

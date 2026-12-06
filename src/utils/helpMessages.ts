@@ -5,6 +5,7 @@ export function printDaemonHelp(): void {
     console.log("Commands:");
     console.log("  start                    Start the daemon process");
     console.log("  stop                     Stop the daemon (stops all tunnels)");
+    console.log("  restart [-f]             Stop the daemon and start it again. Asks while tunnels or the device agent run; -f skips the question");
     console.log("  status                   Show daemon PID and uptime");
     console.log("Tunnel operations:");
     console.log("  pinggy ps                List running tunnels");

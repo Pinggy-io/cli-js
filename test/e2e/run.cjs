@@ -82,6 +82,7 @@ const cases = [
   require('./cases/restart.cjs'),
   require('./cases/reconnect-limit.cjs'),
   require('./cases/libpinggy-log.cjs'),
+  require('./cases/daemon-restart.cjs'),
   require('./cases/detached-lifecycle.cjs'),
   require('./cases/detached-pair.cjs'),
 

@@ -4,6 +4,7 @@ import os from "os";
 import { logger } from "../../logger.js";
 import type { IPty } from "node-pty";
 import { TerminalHandle } from "./terminalRegistry.js";
+import { shellEnvironment } from "./terminalHost.js";
 import {
     NodePty, hasExecutableSpawnHelper, makeSpawnHelperExecutable, requireNodePty, resolveNodePtyRoot,
 } from "./nodePtyRuntime.js";
@@ -150,7 +151,7 @@ export function spawnPty(request: PtySpawnRequest): PtySession {
         cols: request.cols,
         rows: request.rows,
         cwd: resolveCwd(request.cwd),
-        env: { ...process.env, TERM: TERM_NAME } as Record<string, string>,
+        env: { ...shellEnvironment(process.env), TERM: TERM_NAME } as Record<string, string>,
         // Buffers rather than strings. node-pty decodes per read otherwise, and a read that ends
         // mid-character yields a replacement character the browser can never recover.
         encoding: null,

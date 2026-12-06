@@ -52,9 +52,9 @@ describe("IPC version compatibility", () => {
         expect(isIpcCompatible({ pid: 1, port: 1, startedAt: "", ipcVersion: IPC_VERSION })).toBe(true);
     });
 
-    test("mismatch message tells CLI users to stop the daemon", () => {
+    test("mismatch message tells CLI users to restart the daemon", () => {
         const msg = ipcMismatchMessage({ pid: 42, port: 1, startedAt: "", ipcVersion: IPC_VERSION + 1 });
-        expect(msg).toContain("pinggy daemon stop");
+        expect(msg).toContain("pinggy daemon restart");
         expect(msg).toContain("PID 42");
         expect(msg).toContain(`v${IPC_VERSION + 1}`);
         expect(msg).toContain(`v${IPC_VERSION}`);
@@ -63,7 +63,7 @@ describe("IPC version compatibility", () => {
     test("mismatch message for an app-hosted daemon points at the app", () => {
         const msg = ipcMismatchMessage({ pid: 42, port: 1, startedAt: "", host: DaemonHost.APP });
         expect(msg).toContain("Pinggy app");
-        expect(msg).not.toContain("pinggy daemon stop");
+        expect(msg).not.toContain("pinggy daemon restart");
     });
 
     test("ensureDaemonRunning rejects a live daemon with a different ipcVersion", async () => {
