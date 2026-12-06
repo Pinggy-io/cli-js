@@ -1,7 +1,8 @@
 /**
  * `pinggy daemon restart [-f]`: stop the daemon as `daemon stop` does, then start a new one from the installed
  * version. Every tunnel stops. Only auto-start tunnels and the device agent start again, so it asks first when
- * something runs. `-f` skips the question.
+ * something runs. `-f` skips the question. In a device terminal the daemon opened, the stop would end this CLI, so
+ * the restart goes on in a process that outlives it.
  */
 import pico from "picocolors";
 import { DaemonHost, SessionMode } from "../../../daemon/ipc/ipcRoutes.js";
@@ -9,24 +10,32 @@ import type { DaemonInfo } from "../../../daemon/lifecycle/daemonChild.js";
 import { savedDeviceAgent } from "../../../daemon/lifecycle/daemonConfig.js";
 import {
     ActiveTunnelSummary, DAEMON_RESTART_COMMAND, StopDaemonResult, describeIpcVersions, isIpcCompatible,
-    isProcessAlive, readActiveTunnels, startDaemon, startDaemonWith, stopDaemon,
+    isProcessAlive, readActiveTunnels, spawnDetachedPinggy, startDaemon, startDaemonWith, stopDaemon,
 } from "../../../daemon/lifecycle/daemonManager.js";
 import {
-    DaemonServiceOwner, daemonServiceOwner, startDaemonService, toolError,
+    DaemonServiceOwner, daemonServiceOwner, queueSystemdRestart, startDaemonService, toolError,
 } from "../../../daemon/lifecycle/serviceInstaller.js";
 import {
     isAgentRunning, machineBackgroundAgentDependencies, readBackgroundAgent,
 } from "../../../devices/backgroundAgent.js";
-import { Prompter, isInteractiveTerminal, isYesAnswer, terminalPrompter } from "../../../devices/login/prompts.js";
+import {
+    Prompter, askOrCancel, isInteractiveTerminal, isYesAnswer, terminalPrompter,
+} from "../../../devices/login/prompts.js";
+import { runsInTerminalOf, withoutTerminalHost } from "../../../devices/terminal/terminalHost.js";
+import { getDaemonLogPath } from "../../../utils/configDir.js";
 import { EXIT_FAILED, EXIT_OK } from "../../../utils/exitCodes.js";
 import CLIPrinter from "../../../utils/printer.js";
 import { errorMessage, getLocalAddress } from "../../../utils/util.js";
 import { SavedTunnelConfig, getAutoStartConfigs } from "../../configStore.js";
 
-const NO_TERMINAL_MESSAGE = `${DAEMON_RESTART_COMMAND} asks before it stops tunnels. `
+const NO_TERMINAL_MESSAGE = `${DAEMON_RESTART_COMMAND} asks first while tunnels or the device agent run. `
     + "Run it in a terminal, or add -f to restart without asking.";
 const APP_REFUSAL = "The Pinggy daemon runs inside the Pinggy desktop app. Restart the Pinggy app to restart it.";
 const MAX_LISTED_TUNNELS = 10;
+/** What the process that outlives a device terminal runs. The question was answered in that terminal. */
+const RESTART_HELPER_ARGS = ["daemon", "restart", "-f"];
+const AGENT_LINE = "Remote terminal sessions on this device end.";
+const THIS_TERMINAL_LINE = "This terminal is one of them. The restart goes on in the background after it closes.";
 
 export interface DaemonRestartOptions {
     /** `-f`: restart without asking. */
@@ -40,6 +49,8 @@ export interface RestartPreview {
     autoStart: SavedTunnelConfig[];
     /** True while the daemon runs the device agent. */
     agentRuns: boolean;
+    /** True in a device terminal the daemon opened, which the restart ends. */
+    inThisTerminal: boolean;
 }
 
 export interface DaemonRestartDependencies {
@@ -53,6 +64,12 @@ export interface DaemonRestartDependencies {
     isProcessAlive(pid: number): boolean;
     startDaemon(): Promise<DaemonInfo>;
     startService(owner: DaemonServiceOwner): Promise<DaemonInfo>;
+    /** True when this CLI runs in a device terminal the daemon `pid` opened. Stopping that daemon ends this CLI. */
+    runsInTerminalOf(pid: number): boolean;
+    /** Has systemd restart the daemon's unit, and returns before the stop. */
+    queueSystemdRestart(): void;
+    /** Starts `pinggy daemon restart -f` in a process that outlives this one. */
+    spawnRestartHelper(): Promise<void>;
     isInteractive(): boolean;
     prompter: Prompter;
     print(message: string): void;
@@ -71,6 +88,11 @@ export function machineDaemonRestartDependencies(): DaemonRestartDependencies {
         isProcessAlive,
         startDaemon,
         startService: (owner) => startDaemonWith(() => startDaemonService(owner)),
+        runsInTerminalOf: (pid) => runsInTerminalOf(pid),
+        queueSystemdRestart: () => queueSystemdRestart(),
+        // Without the variable, so the helper restarts in place and does not hand off again.
+        spawnRestartHelper: () => spawnDetachedPinggy(RESTART_HELPER_ARGS, withoutTerminalHost(process.env),
+            getDaemonLogPath()),
         isInteractive: isInteractiveTerminal,
         prompter: terminalPrompter,
         print: (message) => CLIPrinter.print(message),
@@ -99,15 +121,23 @@ export async function runDaemonRestart(info: DaemonInfo, options: DaemonRestartO
         dependencies.printError(APP_REFUSAL);
         return EXIT_FAILED;
     }
+    const inThisTerminal = dependencies.runsInTerminalOf(info.pid);
     const autoStart = dependencies.autoStartConfigs();
     if (!options.skipConfirmation) {
-        const refusal = await askBeforeRestart(info, autoStart, dependencies);
+        const refusal = await askBeforeRestart(info, autoStart, inThisTerminal, dependencies);
         if (refusal !== null) return refusal;
     }
 
-    dependencies.print(pico.cyanBright(`Restarting the daemon (PID ${info.pid})...`));
     // Read before the stop: once the daemon exits, no service names its PID.
     const owner = dependencies.serviceOwner(info);
+    return inThisTerminal
+        ? handOffRestart(info, owner, dependencies)
+        : restartHere(info, owner, autoStart, dependencies);
+}
+
+async function restartHere(info: DaemonInfo, owner: DaemonServiceOwner | null, autoStart: SavedTunnelConfig[],
+                           dependencies: DaemonRestartDependencies): Promise<number> {
+    dependencies.print(pico.cyanBright(`Restarting the daemon (PID ${info.pid})...`));
     if (!(await stopOldDaemon(info, dependencies))) return EXIT_FAILED;
 
     let started: DaemonInfo;
@@ -126,13 +156,39 @@ export async function runDaemonRestart(info: DaemonInfo, options: DaemonRestartO
     return EXIT_OK;
 }
 
+/**
+ * The stop kills this CLI with its terminal, before it could start the next daemon. So something that outlives the
+ * terminal restarts the daemon: systemd for its own unit, since this CLI is inside that unit's cgroup, otherwise a
+ * detached `pinggy daemon restart -f`. The lines print first: the stop can end this CLI as soon as it is handed off.
+ * Nothing has stopped when the handoff fails.
+ */
+async function handOffRestart(info: DaemonInfo, owner: DaemonServiceOwner | null,
+                              dependencies: DaemonRestartDependencies): Promise<number> {
+    dependencies.print(pico.cyanBright(`Restarting the daemon (PID ${info.pid}) in the background.`));
+    dependencies.print("This terminal closes when the daemon stops. "
+        + "Reconnect in a few seconds, then run pinggy daemon status.");
+    try {
+        if (owner === DaemonServiceOwner.Systemd) {
+            dependencies.queueSystemdRestart();
+        } else {
+            await dependencies.spawnRestartHelper();
+        }
+    } catch (err) {
+        dependencies.printError(`Could not restart the daemon in the background: ${toolError(err)}`);
+        dependencies.print("Nothing restarted.");
+        return EXIT_FAILED;
+    }
+    return EXIT_OK;
+}
+
 /** @returns null to go on with the restart, or the exit code to end with */
-async function askBeforeRestart(info: DaemonInfo, autoStart: SavedTunnelConfig[],
+async function askBeforeRestart(info: DaemonInfo, autoStart: SavedTunnelConfig[], inThisTerminal: boolean,
                                 dependencies: DaemonRestartDependencies): Promise<number | null> {
     const preview: RestartPreview = {
         running: await dependencies.readTunnels(info),
         autoStart,
         agentRuns: await dependencies.agentRuns(),
+        inThisTerminal,
     };
     if (!somethingStops(preview)) return null;
     if (!dependencies.isInteractive()) {
@@ -141,7 +197,12 @@ async function askBeforeRestart(info: DaemonInfo, autoStart: SavedTunnelConfig[]
     }
     describeRestart(preview).forEach((line) => dependencies.print(line));
     dependencies.print("");
-    if (!isYesAnswer(await dependencies.prompter.ask(restartQuestion(preview)))) {
+    const answer = await askOrCancel(dependencies.prompter, restartQuestion(preview));
+    if (answer === null) {
+        dependencies.print(pico.yellow("Cancelled. Nothing restarted."));
+        return EXIT_FAILED;
+    }
+    if (!isYesAnswer(answer)) {
         dependencies.print("Nothing restarted.");
         return EXIT_OK;
     }
@@ -149,8 +210,8 @@ async function askBeforeRestart(info: DaemonInfo, autoStart: SavedTunnelConfig[]
 }
 
 /** False when nothing runs, so the restart loses nothing and asks nothing. */
-function somethingStops({ running, agentRuns }: RestartPreview): boolean {
-    return running === null || running.length > 0 || agentRuns;
+function somethingStops({ running, agentRuns, inThisTerminal }: RestartPreview): boolean {
+    return running === null || running.length > 0 || agentRuns || inThisTerminal;
 }
 
 /**
@@ -202,11 +263,11 @@ function printRestarted(started: DaemonInfo, autoStart: SavedTunnelConfig[],
 
 /** The lines before the question: what stops, what starts again, and what else ends. */
 export function describeRestart(preview: RestartPreview): string[] {
-    const { running, autoStart, agentRuns } = preview;
+    const { running, autoStart, agentRuns, inThisTerminal } = preview;
     const sections = running === null
         ? [unlistedTunnelsSection(autoStart)]
         : [runningTunnelsSection(running, autoStart), waitingAutoStartSection(running, autoStart)];
-    if (agentRuns) sections.push(["Remote terminal sessions on this device end."]);
+    if (agentRuns || inThisTerminal) sections.push(inThisTerminal ? [AGENT_LINE, THIS_TERMINAL_LINE] : [AGENT_LINE]);
     return sections
         .filter((section) => section.length > 0)
         .flatMap((section, index) => (index === 0 ? section : ["", ...section]));

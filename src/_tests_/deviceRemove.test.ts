@@ -33,6 +33,8 @@ function harness(options: {
     foreground?: ForegroundAgentRecord | null;
     interactive?: boolean;
     answer?: string;
+    /** Ctrl+C at the question. */
+    cancel?: boolean;
     bootEntry?: FakeBootEntryOptions;
 } = {}) {
     const calls: string[] = [];
@@ -85,6 +87,7 @@ function harness(options: {
         prompter: {
             ask: async (question) => {
                 asked.push(question);
+                if (options.cancel) throw Object.assign(new Error('Aborted with Ctrl+C'), { name: 'AbortError' });
                 return options.answer ?? '';
             },
             askHidden: async () => '',
@@ -134,6 +137,15 @@ describe('device remove', () => {
         expect(await runDeviceRemove({ skipConfirmation: false }, cli.dependencies)).toBe(EXIT_OK);
 
         expect(cli.printed).toContain('Nothing removed.');
+        expect(cli.calls).toEqual([]);
+    });
+
+    test('Ctrl+C at the question removes nothing and exits 1', async () => {
+        const cli = harness({ background: DeviceAgentState.Connected, cancel: true });
+
+        expect(await runDeviceRemove({ skipConfirmation: false }, cli.dependencies)).toBe(EXIT_FAILED);
+
+        expect(cli.printed.at(-1)).toBe('Cancelled. Nothing removed.');
         expect(cli.calls).toEqual([]);
     });
 

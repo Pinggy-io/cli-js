@@ -14,7 +14,7 @@ import {
     ForegroundAgentRecord, ForegroundStopDependencies, machineForegroundStopDependencies,
     stopForegroundAgentBeforeRemove,
 } from "./foregroundAgent.js";
-import { Prompter, isInteractiveTerminal, isYesAnswer, terminalPrompter } from "./login/prompts.js";
+import { Prompter, askOrCancel, isInteractiveTerminal, isYesAnswer, terminalPrompter } from "./login/prompts.js";
 import { EXIT_FAILED, EXIT_OK } from "../utils/exitCodes.js";
 import CLIPrinter from "../utils/printer.js";
 
@@ -98,12 +98,18 @@ export function describeActivity(activity: DeviceActivity): string[] {
     return lines;
 }
 
-async function confirmed(options: DeviceRemoveOptions, dependencies: DeviceRemoveDependencies): Promise<boolean> {
-    if (options.skipConfirmation) {
-        return true;
+/** @returns null to go on with the removal, or the exit code to end with */
+async function askBeforeRemove(dependencies: DeviceRemoveDependencies): Promise<number | null> {
+    const answer = await askOrCancel(dependencies.prompter, "Remove this device from this machine? [y/N] ");
+    if (answer === null) {
+        dependencies.print(pico.yellow("Cancelled. Nothing removed."));
+        return EXIT_FAILED;
     }
-    const answer = await dependencies.prompter.ask("Remove this device from this machine? [y/N] ");
-    return isYesAnswer(answer);
+    if (!isYesAnswer(answer)) {
+        dependencies.print("Nothing removed.");
+        return EXIT_OK;
+    }
+    return null;
 }
 
 /** @returns the process exit code */
@@ -120,9 +126,9 @@ export async function runDeviceRemove(options: DeviceRemoveOptions,
     }
 
     describeActivity(activity).forEach((line) => dependencies.print(line));
-    if (!(await confirmed(options, dependencies))) {
-        dependencies.print("Nothing removed.");
-        return EXIT_OK;
+    if (!options.skipConfirmation) {
+        const refusal = await askBeforeRemove(dependencies);
+        if (refusal !== null) return refusal;
     }
 
     // A running agent keeps the machine online and writes device.json back on its next welcome.

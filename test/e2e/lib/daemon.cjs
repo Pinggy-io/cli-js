@@ -161,17 +161,29 @@ async function waitForPidGone(pid, maxMs) {
   return !isPidAlive(pid);
 }
 
-// Runs a `daemon restart` command line and returns the new daemon.json. Throws unless it exits 0, says so, a daemon
-// with another PID runs, and the old daemon has exited.
-async function restartDaemon(binary, sandbox, args, oldPid) {
+// daemon.json of a live daemon whose PID is not `oldPid`, or null. A restart in the background may still show the
+// old daemon's file for a while.
+async function waitForNewDaemon(sandbox, oldPid, maxMs) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    const info = readDaemonInfo(sandbox);
+    if (info && info.pid !== oldPid && info.port && isPidAlive(info.pid)) return info;
+    await sleep(100);
+  }
+  return null;
+}
+
+// Runs a `daemon restart` command line and returns the new daemon.json. Throws unless it exits 0, prints `reported`,
+// a daemon with another PID runs, and the old daemon has exited. `env` adds to the command's environment.
+async function restartDaemon(binary, sandbox, args, oldPid, { env, reported = /Daemon restarted/ } = {}) {
   const command = args.join(' ');
-  const res = await runSubcommand(binary, args, { timeoutMs: 30000 });
+  const res = await runSubcommand(binary, args, { timeoutMs: 30000, env });
   if (res.code !== 0) throw new Error(`${command} exited ${res.code}: ${res.combined.slice(0, 600)}`);
-  if (!/Daemon restarted/.test(res.combined)) {
+  if (!reported.test(res.combined)) {
     throw new Error(`${command} did not report the restart: ${res.combined.slice(0, 600)}`);
   }
-  const info = await waitForDaemonInfo(sandbox, 8000);
-  if (!info || info.pid === oldPid) throw new Error(`no new daemon after ${command}: ${JSON.stringify(info)}`);
+  const info = await waitForNewDaemon(sandbox, oldPid, 15000);
+  if (!info) throw new Error(`no new daemon after ${command}: ${JSON.stringify(readDaemonInfo(sandbox))}`);
   if (!(await waitForPidGone(oldPid, 3000))) throw new Error(`old daemon PID ${oldPid} still alive after ${command}`);
   return info;
 }

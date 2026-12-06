@@ -1,7 +1,7 @@
 import { describe, test, expect } from '@jest/globals';
 
 import {
-    DaemonServiceOwner, ServiceQuery, daemonServiceOwner, startDaemonService,
+    DaemonServiceOwner, ServiceQuery, daemonServiceOwner, queueSystemdRestart, startDaemonService,
 } from '../daemon/lifecycle/serviceInstaller.js';
 
 /** Which service runs the daemon, and how `pinggy daemon restart` starts the next daemon through it. */
@@ -58,5 +58,13 @@ describe('startDaemonService', () => {
 
     test('launchd kickstarts the job without -k, which never kills a running daemon', () => {
         expect(commandsFor(DaemonServiceOwner.Launchd)).toEqual([['launchctl', 'kickstart', 'gui/501/io.pinggy.agent']]);
+    });
+});
+
+describe('queueSystemdRestart', () => {
+    test('queues the restart of the unit and does not wait for it', () => {
+        const commands: string[][] = [];
+        queueSystemdRestart((command, args) => { commands.push([command, ...args]); });
+        expect(commands).toEqual([['systemctl', '--user', 'restart', '--no-block', 'pinggy']]);
     });
 });

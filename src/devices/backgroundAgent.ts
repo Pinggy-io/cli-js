@@ -5,7 +5,9 @@ import { getDaemonLogPath } from "../utils/configDir.js";
 import { errorMessage } from "../utils/util.js";
 import { isErrorResponse } from "../types.js";
 import { DaemonInfo } from "../daemon/lifecycle/daemonChild.js";
-import { ensureDaemonRunning, getDaemonInfo, isIpcCompatible } from "../daemon/lifecycle/daemonManager.js";
+import {
+    DAEMON_RESTART_COMMAND, ensureDaemonRunning, getDaemonInfo, isIpcCompatible,
+} from "../daemon/lifecycle/daemonManager.js";
 import { forgetDeviceAgent, savedDeviceAgent } from "../daemon/lifecycle/daemonConfig.js";
 import { HTTP_NOT_FOUND, IPCClient, IPCHttpError } from "../daemon/ipc/ipcClient.js";
 import { DaemonHost, DeviceAgentState, DeviceAgentStatus } from "../daemon/ipc/ipcRoutes.js";
@@ -139,7 +141,7 @@ export function olderDaemonMessage(daemon: DaemonInfo): string {
     if (daemon.host === DaemonHost.APP) {
         return "The Pinggy app runs an older daemon. Update the Pinggy app, or quit it and run this again.";
     }
-    return "The running daemon predates background devices. Run pinggy daemon stop, then retry. "
+    return `The running daemon predates background devices. Run ${DAEMON_RESTART_COMMAND}, then retry. `
         + "This stops all running tunnels.";
 }
 

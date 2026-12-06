@@ -54,6 +54,11 @@ function harness(options: {
     spawnFails?: boolean;
     interactive?: boolean;
     answer?: string;
+    /** Ctrl+C at the question. */
+    cancel?: boolean;
+    /** The PID in PINGGY_TERMINAL_HOST_PID, as in a device terminal that process opened. */
+    terminalHostPid?: number;
+    handOffFails?: boolean;
 } = {}) {
     const calls: string[] = [];
     const printed: string[] = [];
@@ -87,10 +92,20 @@ function harness(options: {
             if (options.serviceFails) throw new Error('Unit pinggy.service not found.');
             return started;
         },
+        runsInTerminalOf: (pid) => pid === options.terminalHostPid,
+        queueSystemdRestart: () => {
+            calls.push('queue systemd restart');
+            if (options.handOffFails) throw new Error('Failed to connect to bus');
+        },
+        spawnRestartHelper: async () => {
+            calls.push('spawn helper');
+            if (options.handOffFails) throw new Error('spawn EACCES');
+        },
         isInteractive: () => options.interactive ?? true,
         prompter: {
             ask: async (question: string) => {
                 asked.push(question);
+                if (options.cancel) throw Object.assign(new Error('Aborted with Ctrl+C'), { name: 'AbortError' });
                 return options.answer ?? '';
             },
             askHidden: async () => '',
@@ -137,7 +152,7 @@ describe('runDaemonRestart', () => {
         const cli = harness({ running: [tunnel('api', 3000)], interactive: false });
         expect(await cli.run()).toBe(EXIT_FAILED);
         expect(cli.calls).toEqual(['read tunnels']);
-        expect(cli.printed).toEqual(['error: pinggy daemon restart asks before it stops tunnels. '
+        expect(cli.printed).toEqual(['error: pinggy daemon restart asks first while tunnels or the device agent run. '
             + 'Run it in a terminal, or add -f to restart without asking.']);
     });
 
@@ -153,6 +168,13 @@ describe('runDaemonRestart', () => {
         expect(await cli.run()).toBe(EXIT_OK);
         expect(cli.asked).toEqual(['Restart the daemon and stop 1 tunnel? [y/N] ']);
         expect(cli.calls).toEqual(['read tunnels', 'find service', 'stop', 'spawn']);
+    });
+
+    test('Ctrl+C at the question stops nothing and exits 1', async () => {
+        const cli = harness({ running: [tunnel('api', 3000)], cancel: true });
+        expect(await cli.run()).toBe(EXIT_FAILED);
+        expect(cli.calls).toEqual(['read tunnels']);
+        expect(cli.printed.at(-1)).toBe('Cancelled. Nothing restarted.');
     });
 
     test('a tunnel list that cannot be read still asks', async () => {
@@ -212,6 +234,43 @@ describe('runDaemonRestart', () => {
             + `(daemon IPC v${IPC_VERSION + 1}, this CLI expects v${IPC_VERSION}).`);
     });
 
+    test('in a device terminal the daemon opened, it asks, then a detached restart takes over', async () => {
+        const cli = harness({ agentRuns: true, terminalHostPid: OLD_DAEMON.pid, answer: 'y' });
+        expect(await cli.run()).toBe(EXIT_OK);
+        expect(cli.calls).toEqual(['read tunnels', 'find service', 'spawn helper']);
+        expect(cli.printed).toContain(
+            'This terminal is one of them. The restart goes on in the background after it closes.');
+        expect(cli.printed.slice(-2)).toEqual([
+            'Restarting the daemon (PID 4242) in the background.',
+            'This terminal closes when the daemon stops. Reconnect in a few seconds, then run pinggy daemon status.',
+        ]);
+    });
+
+    test('in that terminal, a daemon systemd runs is restarted by systemd', async () => {
+        const cli = harness({ owner: DaemonServiceOwner.Systemd, terminalHostPid: OLD_DAEMON.pid });
+        expect(await cli.run(FORCE)).toBe(EXIT_OK);
+        expect(cli.calls).toEqual(['find service', 'queue systemd restart']);
+    });
+
+    test('in that terminal, a daemon launchd runs gets the detached restart, which starts it through launchd', async () => {
+        const cli = harness({ owner: DaemonServiceOwner.Launchd, terminalHostPid: OLD_DAEMON.pid });
+        expect(await cli.run(FORCE)).toBe(EXIT_OK);
+        expect(cli.calls).toEqual(['find service', 'spawn helper']);
+    });
+
+    test.each([DaemonServiceOwner.Systemd, null])('a handoff that fails stops nothing (service %p)', async (owner) => {
+        const cli = harness({ owner, terminalHostPid: OLD_DAEMON.pid, handOffFails: true });
+        expect(await cli.run(FORCE)).toBe(EXIT_FAILED);
+        expect(cli.calls).not.toContain('stop');
+        expect(cli.printed.at(-1)).toBe('Nothing restarted.');
+    });
+
+    test('a terminal another process opened restarts in place', async () => {
+        const cli = harness({ terminalHostPid: 9999 });
+        expect(await cli.run(FORCE)).toBe(EXIT_OK);
+        expect(cli.calls).toEqual(['find service', 'stop', 'spawn']);
+    });
+
     test('after the restart it names the new daemon, the auto-start tunnels and the device agent', async () => {
         const cli = harness({
             autoStart: [autoStartConfig('api', 3000), autoStartConfig('cache', 6379)], agentSaved: true,
@@ -228,7 +287,7 @@ describe('runDaemonRestart', () => {
 
 describe('the question', () => {
     const preview = (overrides: Partial<RestartPreview>): RestartPreview =>
-        ({ running: [], autoStart: [], agentRuns: false, ...overrides });
+        ({ running: [], autoStart: [], agentRuns: false, inThisTerminal: false, ...overrides });
     const lines = (overrides: Partial<RestartPreview>): string[] => describeRestart(preview(overrides)).map(plain);
 
     test('each tunnel says whether it starts again, then the waiting auto-start configs and the agent', () => {
@@ -279,6 +338,13 @@ describe('the question', () => {
             '  cache   localhost:6379',
             '',
             'Remote terminal sessions on this device end.',
+        ]);
+    });
+
+    test('in a device terminal the daemon opened, it says this terminal ends too', () => {
+        expect(lines({ agentRuns: true, inThisTerminal: true })).toEqual([
+            'Remote terminal sessions on this device end.',
+            'This terminal is one of them. The restart goes on in the background after it closes.',
         ]);
     });
 

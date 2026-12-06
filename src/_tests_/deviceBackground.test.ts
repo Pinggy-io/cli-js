@@ -289,7 +289,7 @@ describe('connect -b', () => {
 
     // A daemon from before the device routes existed answers them with 404.
     test.each([
-        [DaemonHost.CLI, 'pinggy daemon stop'],
+        [DaemonHost.CLI, 'pinggy daemon restart'],
         [DaemonHost.APP, 'Update the Pinggy app'],
     ])('a daemon hosted by %s that predates the routes says what to do', async (host, advice) => {
         const cli = harness({

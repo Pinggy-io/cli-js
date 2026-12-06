@@ -214,6 +214,8 @@ Stops the daemon as `daemon stop` does, then starts a new one from the installed
 
 When a tunnel or the device agent runs, it lists each tunnel and whether it starts again, then asks. `-f` restarts without asking. With no terminal, it needs `-f`. When systemd or launchd runs the daemon, the new daemon starts through the same service. With no daemon running, it starts one.
 
+Run in the dashboard's remote terminal, the restart goes on in the background: the daemon runs that terminal, so the terminal closes when the daemon stops. Reconnect after a few seconds and run `pinggy daemon status`.
+
 ### Show daemon status
 ```bash
 pinggy daemon status

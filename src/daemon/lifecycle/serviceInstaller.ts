@@ -594,6 +594,17 @@ export function startDaemonService(
 }
 
 /**
+ * Has systemd restart its unit, and returns once the job is queued, before the stop. For a CLI inside the unit's
+ * cgroup, as in a device terminal: systemd kills every process in it when the daemon stops, so that CLI cannot stop
+ * the daemon and then start the next one itself. SIGTERM stops the daemon as `/shutdown` does.
+ *
+ * @throws the tool's error, with its stderr (`toolError()` reads it)
+ */
+export function queueSystemdRestart(run: ServiceCommand = runServiceCommand): void {
+    run("systemctl", ["--user", "restart", "--no-block", SYSTEMD_SERVICE_NAME]);
+}
+
+/**
  * Writes the boot entry and starts it now. Nothing that runs stops or restarts. The caller checks
  * `serviceInstallRefusal()` first.
  *

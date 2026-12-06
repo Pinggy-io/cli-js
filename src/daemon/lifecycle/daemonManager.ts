@@ -4,7 +4,8 @@
  */
 import os from "node:os";
 import fs from "node:fs";
-import { spawn } from "node:child_process";
+import path from "node:path";
+import { SpawnOptions, StdioOptions, spawn } from "node:child_process";
 import { getDaemonInfoPath, getDaemonLockPath, getDaemonLogPath } from "../../utils/configDir.js";
 import { DaemonInfo, DaemonHandle } from "./daemonChild.js";
 import { DaemonHost, IPC_VERSION, SessionMode, ShutdownStatus } from "../ipc/ipcRoutes.js";
@@ -152,27 +153,66 @@ export function startDaemonFromInstalledBinary(binaryPath: string): void {
 }
 
 /**
- * An update can prune the versioned file a long-lived foreground process runs from. That process keeps its code, but
- * cannot start anything from that path, so it starts the daemon from the link. If that daemon speaks another IPC
- * version, the caller gets the usual mismatch error.
+ * How to run this pinggy with `cliArgs` in a new process. An update can prune the versioned file a long-lived
+ * foreground process runs from. That process keeps its code, but cannot start anything from that path, so it starts
+ * the link. If a daemon started that way speaks another IPC version, the caller gets the usual mismatch error.
  */
-export function getDaemonSpawnArgs(
+export function pinggySpawnArgs(
+    cliArgs: string[],
     isPackaged: boolean = isPackagedBinary(),
     executableExists: boolean = fs.existsSync(process.execPath),
     linkPath: string = unixLayoutPaths(os.homedir()).link,
     installedBinary: string | null = installedBinaryForDaemon,
 ): DaemonSpawnArgs {
     if (isPackaged && installedBinary) {
-        return { command: installedBinary, args: ["--_daemon-child"], env: { ...process.env } };
+        return { command: installedBinary, args: cliArgs, env: { ...process.env } };
     }
     if (isPackaged && !executableExists) {
-        return { command: linkPath, args: ["--_daemon-child"], env: { ...process.env } };
+        return { command: linkPath, args: cliArgs, env: { ...process.env } };
     }
     return {
         command: process.execPath,
-        args: [process.argv[1], "--_daemon-child"],
+        args: [process.argv[1], ...cliArgs],
         env: { ...process.env },
     };
+}
+
+export function getDaemonSpawnArgs(
+    isPackaged?: boolean,
+    executableExists?: boolean,
+    linkPath?: string,
+    installedBinary?: string | null,
+): DaemonSpawnArgs {
+    return pinggySpawnArgs(["--_daemon-child"], isPackaged, executableExists, linkPath, installedBinary);
+}
+
+/** A process that outlives this one: in its own session on macOS and Linux, with no console window on Windows. */
+function detachedSpawnOptions(stdio: StdioOptions, env: NodeJS.ProcessEnv): SpawnOptions {
+    return { detached: true, stdio, env, ...(os.platform() === "win32" ? { windowsHide: true } : {}) };
+}
+
+/**
+ * Runs this pinggy with `cliArgs` in a process that outlives this one, and resolves once it runs. Its output is
+ * appended to `outputPath`, because no terminal shows it.
+ *
+ * @throws Error when the output file cannot be opened or the process does not start
+ */
+export async function spawnDetachedPinggy(cliArgs: string[], env: NodeJS.ProcessEnv,
+                                          outputPath: string): Promise<void> {
+    const { command, args } = pinggySpawnArgs(cliArgs);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    const output = fs.openSync(outputPath, "a");
+    try {
+        const child = spawn(command, args, detachedSpawnOptions(["ignore", output, output], env));
+        await new Promise<void>((resolve, reject) => {
+            child.once("spawn", resolve);
+            child.once("error", reject);
+        });
+        child.unref();
+    } finally {
+        // The child holds its own copy of the descriptor.
+        fs.closeSync(output);
+    }
 }
 
 /**
@@ -192,12 +232,7 @@ export async function startDaemon(): Promise<DaemonInfo> {
     let exited = false;
     let exitCode: number | null = null;
 
-    const child = spawn(command, args, {
-        detached: true,
-        stdio: ["ignore", "ignore", "pipe"],
-        env,
-        ...(os.platform() === "win32" ? { windowsHide: true } : {}),
-    });
+    const child = spawn(command, args, detachedSpawnOptions(["ignore", "ignore", "pipe"], env));
 
     child.stderr?.on("data", (chunk: Buffer) => {
         stderrOutput += chunk.toString("utf-8");

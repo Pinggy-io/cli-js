@@ -72,6 +72,16 @@ export function isCtrlCAtPrompt(err: unknown): boolean {
     return err instanceof Error && err.name === ABORT_ERROR_NAME;
 }
 
+/** The answer to `question`, or null when the user presses Ctrl+C at it. */
+export async function askOrCancel(prompter: Prompter, question: string): Promise<string | null> {
+    try {
+        return await prompter.ask(question);
+    } catch (err) {
+        if (!isCtrlCAtPrompt(err)) throw err;
+        return null;
+    }
+}
+
 function marked(question: string): string {
     return `${QUESTION_MARKER} ${question}`;
 }
