@@ -12,6 +12,7 @@ import {
     redirectConfigHome,
     startFakeDashboard,
     startRefusingDashboard,
+    startStallingDashboard,
     welcomeFrame,
 } from './helpers/fakeDashboard.js';
 
@@ -208,7 +209,7 @@ describe('stop conditions', () => {
      * The window the pong watchdog cannot cover, since the watchdog only starts once welcome names
      * the interval. Without this timer the agent waits forever on an accepted socket.
      */
-    test('an upgrade that is never answered is dropped and redialled', async () => {
+    test('a hello that is never answered is dropped and redialled', async () => {
         const dashboard = await startFakeDashboard({
             onHello: (connection) => {
                 // Connection 1 is answered with silence, which is the whole test.
@@ -221,10 +222,37 @@ describe('stop conditions', () => {
 
         await runDeviceAgent('token', dashboard.url, {
             reconnectPolicy: instantRetries(),
-            handshakeTimeoutMillis: 300,
+            welcomeTimeoutMillis: 300,
         });
 
         expect(dashboard.connections()).toBe(2);
+        dashboard.close();
+    }, 15000);
+
+    /**
+     * The window before that one: a proxy that holds the upgrade request while the dashboard behind it
+     * is down. `ws` waits for the 101 with no limit, so without the agent's own deadline this 1 dial
+     * holds the run forever, and the device never comes back once the dashboard does.
+     */
+    test('an upgrade request that is never answered is dropped and redialled', async () => {
+        const dashboard = await startStallingDashboard({
+            stallFirst: 1,
+            onHello: (connection) => {
+                connection.send(welcomeFrame());
+                connection.send(disconnectFrame('revoked'));
+            },
+        });
+
+        await runDeviceAgent('token', dashboard.url, {
+            reconnectPolicy: instantRetries(),
+            dialTimeoutMillis: 300,
+        });
+
+        expect(dashboard.attempts()).toBe(2);
+        expect(dashboard.connections()).toBe(1);
+        const stalls = printed.filter((line) => line.includes('No answer'));
+        expect(stalls).toEqual(['⚠ Warning: No answer from the dashboard. Reconnecting.']);
+        expect(printed.join(' ')).not.toContain('WebSocket was closed');
         dashboard.close();
     }, 15000);
 });

@@ -20,6 +20,7 @@ import {
     redirectConfigHome,
     startFakeDashboard,
     startRefusingDashboard,
+    startStallingDashboard,
     welcomeFrame,
 } from './helpers/fakeDashboard.js';
 
@@ -294,6 +295,28 @@ describe('stopping a run', () => {
         dashboard.close();
     }, 15000);
 
+    /** The dial deadline ends with the run. 1 left running would drop a socket that is already gone. */
+    test('during a dial the dashboard never answers returns at once, and the dial deadline never fires', async () => {
+        const dashboard = await startStallingDashboard();
+        const warnings: string[] = [];
+        const reporter: DeviceAgentReporter = {
+            ...reporterWaitingFor('connecting').reporter,
+            warn: (message) => { warnings.push(message); },
+        };
+
+        const run = startDeviceAgent('token', dashboard.url, { reporter, dialTimeoutMillis: 300 });
+        await waitFor(() => dashboard.attempts() === 1);
+        const stoppedAt = Date.now();
+        const end = await run.stop();
+        const stopMillis = Date.now() - stoppedAt;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+
+        expect(stopMillis).toBeLessThan(1000);
+        expect(end).toEqual({ error: null, welcomed: false });
+        expect(warnings).toEqual([]);
+        dashboard.close();
+    }, 15000);
+
     test('on a live socket closes it with 1000', async () => {
         let closeCode!: (code: number) => void;
         const closed = new Promise<number>((resolve) => { closeCode = resolve; });
@@ -369,6 +392,19 @@ describe('a verify run', () => {
 
         expect(end.error?.code).toBe(AGENT_ERROR_NOT_CONNECTED);
         expect(dashboard.connections()).toBe(1);
+        dashboard.close();
+    }, 15000);
+
+    /** `pinggy device connect` waits on this run. An upgrade nobody answers must not hold the terminal. */
+    test('ends with not_connected when the dashboard never answers the upgrade', async () => {
+        const dashboard = await startStallingDashboard();
+
+        const end = await startDeviceAgent('token', dashboard.url, {
+            verifyOnly: true, reporter: silent, dialTimeoutMillis: 300,
+        }).done;
+
+        expect(end.error?.code).toBe(AGENT_ERROR_NOT_CONNECTED);
+        expect(dashboard.attempts()).toBe(1);
         dashboard.close();
     }, 15000);
 });

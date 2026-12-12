@@ -60,12 +60,22 @@ export const UNAUTHORIZED_STORED_TOKEN_MESSAGE = "The dashboard refused this mac
 export const UNAUTHORIZED_NEW_TOKEN_MESSAGE = "The dashboard refused this device token. Check the token, or copy "
     + "the install command from the dashboard again.";
 
-/**
- * An upgrade that succeeds and is then never answered. Nothing else covers this window: the pong
- * watchdog cannot start until welcome names the interval, so without this the agent waits forever
- * on a dashboard that accepted the socket and stalled.
+/*
+ * The 2 handshake windows each have a limit. The pong watchdog covers neither: it cannot start until
+ * welcome names the interval. Without these limits the agent waits forever in either window.
  */
-const HANDSHAKE_TIMEOUT_MILLIS = 30_000;
+
+/**
+ * The dial: DNS, TCP, TLS and the 101 that accepts the upgrade. `ws` waits for the 101 with no limit. A
+ * proxy that holds the upgrade request while the dashboard behind it is down never answers it.
+ *
+ * 120 s, so a slow link or a slow dashboard still finishes: a dial past the limit starts again from DNS.
+ * Linux gives up on a TCP connect after about 127 s on its own.
+ */
+const DIAL_TIMEOUT_MILLIS = 120_000;
+
+/** An upgrade that succeeds, then no `welcome` answers `hello`. The open socket shows the network works. */
+const WELCOME_TIMEOUT_MILLIS = 30_000;
 
 /**
  * Missed pings before the socket is declared dead. 1 can be a slow network or a busy node; 2 in a
@@ -103,13 +113,16 @@ export function buildCapabilities(terminalSupported: boolean, screenRestoreSuppo
 /**
  * What a host changes about a run. Production's foreground agent passes nothing.
  *
- * A test overrides the 2 things it cannot wait out: a 60 s backoff and a 30 s handshake timer. The daemon
- * (`pinggy device connect`) passes its own reporter, its own port for the tunnel list and actions, and
- * a `device.json` writer that leaves a newer credential alone.
+ * A test overrides the timers it cannot wait out: the 60 s backoff cap, the 120 s dial limit and the 30 s
+ * welcome limit. The daemon (`pinggy device connect`) passes its own reporter, its own port for the
+ * tunnel list and actions, and a `device.json` writer that leaves a newer credential alone.
  */
 export interface DeviceAgentOptions {
     reconnectPolicy?: ReconnectPolicy;
-    handshakeTimeoutMillis?: number;
+    /** The limit on the dial, up to the 101. Default 120 s. */
+    dialTimeoutMillis?: number;
+    /** The limit from `hello` to `welcome`. Default 30 s. */
+    welcomeTimeoutMillis?: number;
     /** Default: the foreground agent's terminal output. */
     reporter?: DeviceAgentReporter;
     /** Where `device/tunnels` reads. Default: the daemon named in daemon.json. */
@@ -161,7 +174,8 @@ interface RunContext {
     server: string;
     identity: DeviceIdentity;
     reconnectPolicy: ReconnectPolicy;
-    handshakeTimeoutMillis: number;
+    dialTimeoutMillis: number;
+    welcomeTimeoutMillis: number;
     terminalHandler: TerminalHandler;
     connection: Connection;
     reporter: DeviceAgentReporter;
@@ -265,7 +279,8 @@ export function startDeviceAgent(token: string, manage?: string, options: Device
         server,
         identity: identityForRun(token, server, stored),
         reconnectPolicy: options.reconnectPolicy ?? new ReconnectPolicy(),
-        handshakeTimeoutMillis: options.handshakeTimeoutMillis ?? HANDSHAKE_TIMEOUT_MILLIS,
+        dialTimeoutMillis: options.dialTimeoutMillis ?? DIAL_TIMEOUT_MILLIS,
+        welcomeTimeoutMillis: options.welcomeTimeoutMillis ?? WELCOME_TIMEOUT_MILLIS,
         terminalHandler: new TerminalHandler({
             send: (frame) => connection.send?.(frame),
             spawn: spawnPty,
@@ -411,11 +426,21 @@ function connectOnce(context: RunContext): Promise<Outcome> {
         /**
          * Terminate, never close. A polite close waits for the peer to answer with a close frame,
          * and the peer is exactly what we have already decided is not answering.
+         *
+         * The attempt ends before the socket does. A dial dropped before `open` makes `ws` raise
+         * "WebSocket was closed before the connection was established", which says nothing new.
          */
         const dropDeadSocket = (message: string) => {
             logger.warn(message);
             reporter.warn(message);
+            finish("retry");
             ws.terminate();
+        };
+
+        /** Starts the limit on the current handshake window. It replaces the previous window's. */
+        const armHandshakeDeadline = (limitMillis: number, message: string) => {
+            if (handshakeDeadline) clearTimeout(handshakeDeadline);
+            handshakeDeadline = setTimeout(() => dropDeadSocket(message), limitMillis);
         };
 
         /** `stop()`: a polite close, then a drop if the dashboard does not answer it in time. */
@@ -428,15 +453,14 @@ function connectOnce(context: RunContext): Promise<Outcome> {
             closeDeadline = setTimeout(() => ws.terminate(), CLOSE_TIMEOUT_MILLIS);
         };
 
+        armHandshakeDeadline(context.dialTimeoutMillis, "No answer from the dashboard. Reconnecting.");
+
         ws.once("open", () => {
             logger.info("Device agent socket open, sending hello");
+            armHandshakeDeadline(context.welcomeTimeoutMillis, "No welcome from the dashboard. Reconnecting.");
             // Before hello: the dashboard's reconcile can close a shell before it answers.
             connection.send = sendFrame;
             sendFrame(request(CHANNEL_SYSTEM, OP_HELLO, buildHello(terminalHandler)));
-
-            handshakeDeadline = setTimeout(() => {
-                dropDeadSocket("No welcome from the dashboard. Reconnecting.");
-            }, context.handshakeTimeoutMillis);
         });
 
         // ws answers an inbound ping on its own (autoPong), so nothing is needed here. What is
@@ -546,7 +570,7 @@ function connectOnce(context: RunContext): Promise<Outcome> {
         ws.on("error", (err) => {
             logger.warn("Device agent socket error", { error: err.message });
             // A stop that ends a dial in progress raises an error of its own, and so does the close after an
-            // answer that already settled this attempt, such as a 401. Neither says anything new.
+            // attempt already settled, such as a 401 or a dial past its deadline. Neither says anything new.
             if (!state.stopRequested && !settled) {
                 reporter.warn(err.message);
             }
