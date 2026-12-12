@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { AddressInfo } from 'net';
+import type { Duplex } from 'stream';
 
 /**
  * A dashboard the device agent can actually dial, for the behaviour that only exists on a live
@@ -131,33 +132,27 @@ export async function startFakeDashboard(options: FakeDashboardOptions = {}): Pr
     };
 }
 
-export interface RefusingDashboard {
+export interface GatedDashboard {
     readonly url: string;
-    /** Upgrade requests received, refused or not. A terminal outcome means this stays at 1. */
+    /** Upgrade requests received, held back or not. A terminal outcome means this stays at 1. */
     attempts(): number;
-    /** Upgrades that completed, which is 0 unless refuseFirst was set. */
+    /** Upgrades that completed, which is 0 unless only the first few were held back. */
     connections(): number;
     close(): void;
 }
 
-export interface RefusingDashboardOptions {
-    /** Upgrades to refuse before accepting. Omit to refuse every one. */
-    refuseFirst?: number;
-    onHello?: OnHello;
-}
-
 /**
- * Refuses the upgrade with a status code, before any WebSocket exists.
+ * Hands the first `heldBack` upgrade requests to `holdBack`, and the rest to `ws`.
  *
- * This needs a raw http server: the refusal happens on the upgrade request itself, which is the
- * whole point of a 401 here. `noServer` then lets the accepted ones through to `ws`.
+ * This needs a raw http server: refusing and stalling both act on the upgrade request itself, before
+ * any WebSocket exists. `noServer` then lets the accepted ones through to `ws`. A socket `holdBack`
+ * keeps open is destroyed on close, so a failed test cannot leave it holding jest open.
  */
-export async function startRefusingDashboard(statusCode: number,
-                                             options: RefusingDashboardOptions = {}): Promise<RefusingDashboard> {
+async function startUpgradeGate(heldBack: number, holdBack: (socket: Duplex) => void,
+                                onHello?: OnHello): Promise<GatedDashboard> {
     const server = http.createServer();
     const webSocketServer = new WebSocketServer({ noServer: true });
-    const refuseFirst = options.refuseFirst ?? Infinity;
-    const crlf = String.fromCharCode(13, 10);
+    const heldSockets: Duplex[] = [];
 
     let attemptCount = 0;
     let connectionCount = 0;
@@ -165,16 +160,16 @@ export async function startRefusingDashboard(statusCode: number,
     server.on('upgrade', (request, socket, head) => {
         attemptCount += 1;
 
-        if (attemptCount > refuseFirst) {
+        if (attemptCount > heldBack) {
             webSocketServer.handleUpgrade(request, socket as never, head, (accepted) => {
                 connectionCount += 1;
-                wireConnection(accepted, connectionCount, options.onHello);
+                wireConnection(accepted, connectionCount, onHello);
             });
             return;
         }
 
-        socket.write(`HTTP/1.1 ${statusCode} Refused${crlf}Connection: close${crlf}${crlf}`);
-        socket.destroy();
+        heldSockets.push(socket);
+        holdBack(socket);
     });
 
     server.listen(0, '127.0.0.1');
@@ -186,10 +181,44 @@ export async function startRefusingDashboard(statusCode: number,
         attempts: () => attemptCount,
         connections: () => connectionCount,
         close: () => {
+            heldSockets.forEach((socket) => socket.destroy());
             webSocketServer.close();
             server.close();
         },
     };
+}
+
+export interface RefusingDashboardOptions {
+    /** Upgrades to refuse before accepting. Omit to refuse every one. */
+    refuseFirst?: number;
+    onHello?: OnHello;
+}
+
+/** Refuses the upgrade request with a status code, such as 401, before any WebSocket exists. */
+export async function startRefusingDashboard(statusCode: number,
+                                             options: RefusingDashboardOptions = {}): Promise<GatedDashboard> {
+    const crlf = String.fromCharCode(13, 10);
+    return startUpgradeGate(options.refuseFirst ?? Infinity, (socket) => {
+        socket.write(`HTTP/1.1 ${statusCode} Refused${crlf}Connection: close${crlf}${crlf}`);
+        socket.destroy();
+    }, options.onHello);
+}
+
+export interface StallingDashboardOptions {
+    /** Upgrades to leave unanswered before accepting. Omit to answer none. */
+    stallFirst?: number;
+    onHello?: OnHello;
+}
+
+/**
+ * Reads the upgrade request and never answers it, the way a proxy does when it holds the request while
+ * the dashboard behind it is down. The socket stays open, and nothing on the agent's side times it out.
+ */
+export async function startStallingDashboard(options: StallingDashboardOptions = {}): Promise<GatedDashboard> {
+    return startUpgradeGate(options.stallFirst ?? Infinity, (socket) => {
+        // The agent drops the socket when it gives up, which can reset it.
+        socket.on('error', () => undefined);
+    }, options.onHello);
 }
 
 /**
