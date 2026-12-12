@@ -4,17 +4,18 @@
  */
 import os from "node:os";
 import fs from "node:fs";
-import { spawn } from "node:child_process";
+import path from "node:path";
+import { SpawnOptions, StdioOptions, spawn } from "node:child_process";
 import { getDaemonInfoPath, getDaemonLockPath, getDaemonLogPath } from "../../utils/configDir.js";
 import { DaemonInfo, DaemonHandle } from "./daemonChild.js";
-import { DaemonHost, IPC_VERSION, ShutdownStatus } from "../ipc/ipcRoutes.js";
+import { DaemonHost, IPC_VERSION, SessionMode, ShutdownStatus } from "../ipc/ipcRoutes.js";
 import { logger } from "../../logger.js";
 import { ClientOrigin } from "../ipc/ipcClient.js";
+import type { TunnelResponseV2 } from "../../remote_management/handler.js";
 import { TunnelStateType } from "../../types.js";
 import { errorMessage, getLocalAddress, getVersion } from "../../utils/util.js";
 import CLIPrinter from "../../utils/printer.js";
 import { readUpdateState, writeUpdateState } from "../../update/updateState.js";
-import { serviceRestartInstruction } from "./serviceInstaller.js";
 import { isPackagedBinary } from "../../devices/terminal/nodePtyRuntime.js";
 import { unixLayoutPaths } from "../../update/installKind.js";
 import { startedInEarlierBoot } from "./bootId.js";
@@ -38,7 +39,9 @@ export function setDaemonLauncher(launcher: DaemonLauncher | null): void {
 const DAEMON_SPAWN_TIMEOUT_MS = 8000;
 const DAEMON_POLL_INTERVAL_MS = 200;
 const SPAWN_FAILED_EXIT_CODE = -1;
-const DAEMON_STOP_INSTRUCTION = '"pinggy daemon stop"';
+
+/** Stops the daemon and starts a new one from the installed version. */
+export const DAEMON_RESTART_COMMAND = "pinggy daemon restart";
 
 /**
  * Check if a process with the given PID is alive.
@@ -99,37 +102,37 @@ export function isIpcCompatible(info: DaemonInfo): boolean {
     return daemonIpcVersion(info) === IPC_VERSION;
 }
 
+/** "daemon IPC v3, this CLI expects v4": the 2 versions an IPC mismatch message names. */
+export function describeIpcVersions(info: DaemonInfo): string {
+    return `daemon IPC v${daemonIpcVersion(info)}, this CLI expects v${IPC_VERSION}`;
+}
+
 /**
  * Human-readable explanation of an IPC version mismatch, with the fix.
  * A daemon left behind by an older or newer CLI build keeps running after
  * an upgrade; the user has to restart it to pick up the new code.
  */
 export function ipcMismatchMessage(info: DaemonInfo): string {
-    const versions = `daemon IPC v${daemonIpcVersion(info)}, this CLI expects v${IPC_VERSION}`;
+    const versions = describeIpcVersions(info);
     if (info.host === DaemonHost.APP) {
         return `The Pinggy app is running a daemon from a different version (${versions}). Update or restart the Pinggy app.`;
     }
     return `A daemon from a different Pinggy CLI version is running (PID ${info.pid}; ${versions}). `
-        + `Run "pinggy daemon stop" and retry. This stops all running tunnels.`;
+        + `Run "${DAEMON_RESTART_COMMAND}" and retry. This stops all running tunnels.`;
 }
 
 /**
  * Tells the user once per CLI version that the daemon runs an older build. The daemon keeps the code it started with,
  * so after an update the 2 differ until it restarts.
  */
-export function printDaemonVersionNoticeOnce(
-    info: DaemonInfo,
-    restartInstruction: (daemon: DaemonInfo) => string | null = serviceRestartInstruction,
-    running: string = getVersion(),
-): void {
+export function printDaemonVersionNoticeOnce(info: DaemonInfo, running: string = getVersion()): void {
     if (process.stdout.isTTY !== true || info.host === DaemonHost.APP) return;
     if (!running || info.cliVersion === running || readUpdateState().lastDaemonNoticeVersion === running) return;
 
     const runs = info.cliVersion ? `The daemon runs ${info.cliVersion}.` : "The daemon runs an older version.";
-    const instruction = restartInstruction(info) ?? DAEMON_STOP_INSTRUCTION;
     // Written first, so a state file that cannot be written does not repeat the line on every command.
     if (writeUpdateState({ lastDaemonNoticeVersion: running })) {
-        CLIPrinter.print(`${runs} Run ${instruction} to start ${running}. This stops all running tunnels.`);
+        CLIPrinter.print(`${runs} Run "${DAEMON_RESTART_COMMAND}" to start ${running}. This stops all running tunnels.`);
     }
 }
 
@@ -150,27 +153,66 @@ export function startDaemonFromInstalledBinary(binaryPath: string): void {
 }
 
 /**
- * An update can prune the versioned file a long-lived foreground process runs from. That process keeps its code, but
- * cannot start anything from that path, so it starts the daemon from the link. If that daemon speaks another IPC
- * version, the caller gets the usual mismatch error.
+ * How to run this pinggy with `cliArgs` in a new process. An update can prune the versioned file a long-lived
+ * foreground process runs from. That process keeps its code, but cannot start anything from that path, so it starts
+ * the link. If a daemon started that way speaks another IPC version, the caller gets the usual mismatch error.
  */
-export function getDaemonSpawnArgs(
+export function pinggySpawnArgs(
+    cliArgs: string[],
     isPackaged: boolean = isPackagedBinary(),
     executableExists: boolean = fs.existsSync(process.execPath),
     linkPath: string = unixLayoutPaths(os.homedir()).link,
     installedBinary: string | null = installedBinaryForDaemon,
 ): DaemonSpawnArgs {
     if (isPackaged && installedBinary) {
-        return { command: installedBinary, args: ["--_daemon-child"], env: { ...process.env } };
+        return { command: installedBinary, args: cliArgs, env: { ...process.env } };
     }
     if (isPackaged && !executableExists) {
-        return { command: linkPath, args: ["--_daemon-child"], env: { ...process.env } };
+        return { command: linkPath, args: cliArgs, env: { ...process.env } };
     }
     return {
         command: process.execPath,
-        args: [process.argv[1], "--_daemon-child"],
+        args: [process.argv[1], ...cliArgs],
         env: { ...process.env },
     };
+}
+
+export function getDaemonSpawnArgs(
+    isPackaged?: boolean,
+    executableExists?: boolean,
+    linkPath?: string,
+    installedBinary?: string | null,
+): DaemonSpawnArgs {
+    return pinggySpawnArgs(["--_daemon-child"], isPackaged, executableExists, linkPath, installedBinary);
+}
+
+/** A process that outlives this one: in its own session on macOS and Linux, with no console window on Windows. */
+function detachedSpawnOptions(stdio: StdioOptions, env: NodeJS.ProcessEnv): SpawnOptions {
+    return { detached: true, stdio, env, ...(os.platform() === "win32" ? { windowsHide: true } : {}) };
+}
+
+/**
+ * Runs this pinggy with `cliArgs` in a process that outlives this one, and resolves once it runs. Its output is
+ * appended to `outputPath`, because no terminal shows it.
+ *
+ * @throws Error when the output file cannot be opened or the process does not start
+ */
+export async function spawnDetachedPinggy(cliArgs: string[], env: NodeJS.ProcessEnv,
+                                          outputPath: string): Promise<void> {
+    const { command, args } = pinggySpawnArgs(cliArgs);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    const output = fs.openSync(outputPath, "a");
+    try {
+        const child = spawn(command, args, detachedSpawnOptions(["ignore", output, output], env));
+        await new Promise<void>((resolve, reject) => {
+            child.once("spawn", resolve);
+            child.once("error", reject);
+        });
+        child.unref();
+    } finally {
+        // The child holds its own copy of the descriptor.
+        fs.closeSync(output);
+    }
 }
 
 /**
@@ -190,12 +232,7 @@ export async function startDaemon(): Promise<DaemonInfo> {
     let exited = false;
     let exitCode: number | null = null;
 
-    const child = spawn(command, args, {
-        detached: true,
-        stdio: ["ignore", "ignore", "pipe"],
-        env,
-        ...(os.platform() === "win32" ? { windowsHide: true } : {}),
-    });
+    const child = spawn(command, args, detachedSpawnOptions(["ignore", "ignore", "pipe"], env));
 
     child.stderr?.on("data", (chunk: Buffer) => {
         stderrOutput += chunk.toString("utf-8");
@@ -248,9 +285,7 @@ export async function ensureDaemonRunning(): Promise<DaemonInfo> {
     }
 
     if (daemonLauncher) {
-        await daemonLauncher();
-        const info = await pollForDaemonInfo(DAEMON_SPAWN_TIMEOUT_MS);
-        if (!info) throw new Error(`Daemon failed to start. Check ${getDaemonLogPath()} for details.`);
+        const info = await startDaemonWith(daemonLauncher);
         if (!isIpcCompatible(info)) throw new Error(ipcMismatchMessage(info));
         return info;
     }
@@ -275,6 +310,19 @@ export async function ensureDaemonRunning(): Promise<DaemonInfo> {
     }
 
     return startDaemon();
+}
+
+/**
+ * Starts a daemon some other way than this process's own spawn: a host's launcher, or a service. `start` may
+ * return before the daemon writes daemon.json, so this waits for it.
+ *
+ * @throws Error when no daemon writes daemon.json in time
+ */
+export async function startDaemonWith(start: () => void | Promise<void>): Promise<DaemonInfo> {
+    await start();
+    const info = await pollForDaemonInfo(DAEMON_SPAWN_TIMEOUT_MS);
+    if (!info) throw new Error(`Daemon failed to start. Check ${getDaemonLogPath()} for details.`);
+    return info;
 }
 
 export function getInProcessDaemonHandle(): DaemonHandle | null {
@@ -302,38 +350,58 @@ export interface ActiveTunnelSummary {
     name: string;
     localAddress: string;
     urls: string[];
+    /** The saved config the tunnel runs. Absent when the daemon sends none. */
+    configId?: string;
+    /** How the daemon holds the tunnel. Absent from a daemon that predates the field. */
+    mode?: SessionMode;
+}
+
+type ListedTunnel = TunnelResponseV2 & { mode?: SessionMode };
+
+function isActive(tunnel: ListedTunnel): boolean {
+    const state = tunnel?.status?.state;
+    return state !== TunnelStateType.Closed && state !== TunnelStateType.Exited;
+}
+
+function summarize(tunnel: ListedTunnel): ActiveTunnelSummary {
+    return {
+        tunnelId: tunnel.tunnelid,
+        name: tunnel.tunnelconfig?.name || tunnel.tunnelid.slice(0, 8),
+        localAddress: getLocalAddress(tunnel.tunnelconfig),
+        urls: tunnel.remoteurls ?? [],
+        configId: tunnel.tunnelconfig?.configId || undefined,
+        mode: tunnel.mode,
+    };
 }
 
 /**
- * Snapshot of tunnels currently running in the daemon.
- * queries the daemon over HTTP via GET /tunnels.
+ * The tunnels running in the daemon `info` names, through GET /tunnels. A daemon on another IPC version answers too,
+ * because the route takes no version.
+ *
+ * @returns null when the daemon does not answer, or answers with something other than a tunnel list
+ */
+export async function readActiveTunnels(
+    info: DaemonInfo,
+    origin: ClientOrigin = "cli",
+): Promise<ActiveTunnelSummary[] | null> {
+    const { IPCClient } = await import("../ipc/ipcClient.js");
+    try {
+        const tunnels = await new IPCClient(info.port, origin).listTunnels();
+        if (!Array.isArray(tunnels)) return null;
+        return tunnels.filter(isActive).map(summarize);
+    } catch (err) {
+        logger.warn("Failed to list tunnels from daemon", { error: errorMessage(err) });
+        return null;
+    }
+}
+
+/**
+ * Snapshot of tunnels currently running in the daemon. Empty when no daemon runs or it does not answer.
  */
 export async function getActiveTunnelSummaries(origin: ClientOrigin = "app"): Promise<ActiveTunnelSummary[]> {
     const info = getDaemonInfo();
     if (!info) return [];
-
-    const { IPCClient } = await import("../ipc/ipcClient.js");
-    const client = new IPCClient(info.port, origin);
-    let tunnels;
-    try {
-        tunnels = await client.listTunnels();
-    } catch (err) {
-        logger.warn("Failed to list tunnels from daemon", { error: errorMessage(err) });
-        return [];
-    }
-    if (!Array.isArray(tunnels)) return [];
-
-    return tunnels
-        .filter(t => {
-            const state = t?.status?.state;
-            return state !== TunnelStateType.Closed && state !== TunnelStateType.Exited;
-        })
-        .map(t => ({
-            tunnelId: t.tunnelid,
-            name: t.tunnelconfig?.name || t.tunnelid.slice(0, 8),
-            localAddress: getLocalAddress(t.tunnelconfig),
-            urls: t.remoteurls ?? [],
-        }));
+    return (await readActiveTunnels(info, origin)) ?? [];
 }
 
 /**

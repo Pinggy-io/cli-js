@@ -11,7 +11,8 @@ import {
 } from "./loginApi.js";
 import { LoginAnswer, LoginErrorType, LoginStatus } from "./login_schema.js";
 import { settleFileAccess } from "../fileAccess.js";
-import { Prompter, isCtrlCAtPrompt, isInteractiveTerminal, terminalPrompter } from "./prompts.js";
+import { Prompter, isCtrlCAtPrompt, isInteractiveTerminal, isYesAnswer, terminalPrompter } from "./prompts.js";
+import { EXIT_FAILED, EXIT_OK } from "../../utils/exitCodes.js";
 
 /**
  * `pinggy device login`: sign this machine in by email, then run the device agent.
@@ -30,11 +31,7 @@ import { Prompter, isCtrlCAtPrompt, isInteractiveTerminal, terminalPrompter } fr
  * The device token is written to device.json and never printed or logged.
  */
 
-export const EXIT_OK = 0;
-export const EXIT_FAILED = 1;
-
 const DEFAULT_SERVER = "dashboard.pinggy.io";
-const YES_ANSWER = /^y(es)?$/i;
 /** Starts the line that answers the sign-in. The questions start with a cyan one (`prompts.ts`). */
 const RESULT_MARKER = pico.green(pico.bold("→"));
 const SECONDS_PER_MINUTE = 60;
@@ -132,7 +129,7 @@ async function signInAndRunAgent(options: DeviceLoginOptions, dependencies: Devi
         const answer = await dependencies.prompter.ask(
             `This machine is already enrolled as ${stored.device_agent_id ?? "a device"} on ${stored.server}. `
             + "Add it again as a new device? [y/N] ");
-        if (!YES_ANSWER.test(answer.trim())) {
+        if (!isYesAnswer(answer)) {
             await settleFileAccess(options.fileManager, stored.token, stored, dependencies);
             return (await dependencies.runAgent(stored.token, manage, false)) ?? EXIT_OK;
         }

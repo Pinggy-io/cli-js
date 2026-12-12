@@ -5,7 +5,6 @@ import path from "node:path";
 import { DaemonHost, IPC_VERSION } from "../daemon/ipc/ipcRoutes.js";
 import { DaemonInfo } from "../daemon/lifecycle/daemonChild.js";
 import { ensureDaemonRunning, printDaemonVersionNoticeOnce } from "../daemon/lifecycle/daemonManager.js";
-import { serviceRestartInstruction, ServiceQuery } from "../daemon/lifecycle/serviceInstaller.js";
 import { TunnelClient } from "../daemon/tunnelClient.js";
 import { readUpdateState } from "../update/updateState.js";
 import { getDaemonInfoPath } from "../utils/configDir.js";
@@ -26,9 +25,7 @@ function daemon(overrides: Partial<DaemonInfo> = {}): DaemonInfo {
     return { pid: process.pid, port: 1, startedAt: new Date().toISOString(), ipcVersion: IPC_VERSION, cliVersion: OLD_VERSION, host: DaemonHost.CLI, ...overrides };
 }
 
-const noService = (): string | null => null;
-const notice = (info: DaemonInfo, restartInstruction: (daemonInfo: DaemonInfo) => string | null = noService): void =>
-    printDaemonVersionNoticeOnce(info, restartInstruction, RUNNING);
+const notice = (info: DaemonInfo): void => printDaemonVersionNoticeOnce(info, RUNNING);
 
 beforeEach(() => {
     temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "pinggy-daemon-notice-"));
@@ -61,7 +58,7 @@ describe("printDaemonVersionNoticeOnce", () => {
         notice(daemon());
         notice(daemon());
         expect(printed).toEqual([
-            `The daemon runs ${OLD_VERSION}. Run "pinggy daemon stop" to start ${RUNNING}. This stops all running tunnels.`,
+            `The daemon runs ${OLD_VERSION}. Run "pinggy daemon restart" to start ${RUNNING}. This stops all running tunnels.`,
         ]);
         expect(readUpdateState().lastDaemonNoticeVersion).toBe(RUNNING);
     });
@@ -82,12 +79,6 @@ describe("printDaemonVersionNoticeOnce", () => {
         notice(daemon());
         expect(printed).toEqual([]);
         expect(readUpdateState()).toEqual({});
-    });
-
-    test("a daemon a service runs gets the service's restart command", () => {
-        notice(daemon(), () => '"systemctl --user restart pinggy"');
-        expect(printed[0]).toContain('Run "systemctl --user restart pinggy" to start');
-        expect(printed[0]).not.toContain("pinggy daemon stop");
     });
 });
 
@@ -136,35 +127,5 @@ describe("where the line prints", () => {
         writeDaemonJson({ ipcVersion: IPC_VERSION + 1 });
         await expect(client().ensureDaemon()).rejects.toThrow(/different Pinggy CLI version/);
         expect(notices).toHaveLength(0);
-    });
-});
-
-describe("serviceRestartInstruction", () => {
-    const info = { pid: 4242 };
-
-    test("Linux names systemctl when the unit's main pid is this daemon", () => {
-        const query: ServiceQuery = () => "4242\n";
-        expect(serviceRestartInstruction(info, "linux", query)).toBe('"systemctl --user restart pinggy"');
-    });
-
-    test("Linux returns null for another pid", () => {
-        expect(serviceRestartInstruction(info, "linux", () => "0\n")).toBeNull();
-    });
-
-    test("macOS names launchctl when the agent's pid is this daemon", () => {
-        const query: ServiceQuery = () => "gui/501/io.pinggy.agent = {\n\tactive count = 1\n\tpid = 4242\n}";
-        expect(serviceRestartInstruction(info, "darwin", query, 501)).toBe('"launchctl kickstart -k gui/501/io.pinggy.agent"');
-    });
-
-    test("macOS returns null when the agent has no pid", () => {
-        expect(serviceRestartInstruction(info, "darwin", () => "gui/501/io.pinggy.agent = {\n}", 501)).toBeNull();
-    });
-
-    test("a query that fails returns null", () => {
-        expect(serviceRestartInstruction(info, "linux", () => { throw new Error("no systemd"); })).toBeNull();
-    });
-
-    test("Windows returns null, because the task never owns the daemon", () => {
-        expect(serviceRestartInstruction(info, "win32", () => "Running")).toBeNull();
     });
 });

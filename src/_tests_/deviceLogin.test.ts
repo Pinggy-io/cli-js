@@ -1,8 +1,9 @@
 import { describe, test, expect } from '@jest/globals';
 
 import {
-    DeviceLoginDependencies, DeviceLoginOptions, EXIT_FAILED, EXIT_OK, MachineDetails, runDeviceLogin,
+    DeviceLoginDependencies, DeviceLoginOptions, MachineDetails, runDeviceLogin,
 } from '../devices/login/deviceLogin.js';
+import { EXIT_FAILED, EXIT_OK } from '../utils/exitCodes.js';
 import {
     DEVICE_LOGIN_CLIENT_TOKEN, DeviceLoginApi, DeviceLoginApiError, LoginStartRequest, buildDashboardHttpUrl,
     createDeviceLoginApi,

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "@jest/globals";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getDaemonSpawnArgs, startDaemon } from "../daemon/lifecycle/daemonManager.js";
+import {
+    getDaemonSpawnArgs, pinggySpawnArgs, spawnDetachedPinggy, startDaemon,
+} from "../daemon/lifecycle/daemonManager.js";
 import { installerBinaryPath, serviceProgramPath, ServiceInstallContext } from "../daemon/lifecycle/serviceInstaller.js";
 
 const LINK = "/home/me/.pinggy/bin/pinggy";
@@ -49,6 +51,12 @@ describe("getDaemonSpawnArgs", () => {
     test("an unpackaged run starts itself", () => {
         expect(getDaemonSpawnArgs(false, false, LINK).command).toBe(process.execPath);
     });
+
+    test("other arguments run the same program the daemon would", () => {
+        const { command, args } = pinggySpawnArgs(["daemon", "restart", "-f"], true, false, LINK);
+        expect(command).toBe(LINK);
+        expect(args).toEqual(["daemon", "restart", "-f"]);
+    });
 });
 
 describe("startDaemon", () => {
@@ -59,6 +67,19 @@ describe("startDaemon", () => {
             writable: true,
         });
         await expect(startDaemon()).rejects.toThrow(/ENOENT/);
+    });
+});
+
+describe("spawnDetachedPinggy", () => {
+    test("a process that does not start rejects, and the output file exists", async () => {
+        Object.defineProperty(process, "execPath", {
+            value: path.join(temporaryDirectory, "gone", "pinggy"),
+            configurable: true,
+            writable: true,
+        });
+        const outputPath = path.join(temporaryDirectory, "logs", "daemon.log");
+        await expect(spawnDetachedPinggy(["daemon", "restart", "-f"], {}, outputPath)).rejects.toThrow(/ENOENT/);
+        expect(fs.existsSync(outputPath)).toBe(true);
     });
 });
 

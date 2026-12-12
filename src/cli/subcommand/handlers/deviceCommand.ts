@@ -10,9 +10,8 @@ import CLIPrinter from "../../../utils/printer.js";
 import { printAutostartHelp, printDeviceHelp } from "../../../utils/helpMessages.js";
 import { runDeviceAgent } from "../../../devices/deviceAgent.js";
 import { DeviceIdentity, maskToken } from "../../../devices/deviceIdentity.js";
-import {
-    DeviceLoginOptions, EXIT_FAILED, EXIT_OK, machineDeviceLoginDependencies, runDeviceLogin,
-} from "../../../devices/login/deviceLogin.js";
+import { DeviceLoginOptions, machineDeviceLoginDependencies, runDeviceLogin } from "../../../devices/login/deviceLogin.js";
+import { EXIT_FAILED, EXIT_OK, exitUnlessOk } from "../../../utils/exitCodes.js";
 import {
     BackgroundAgentDependencies, describeDeviceState, foregroundRefusal, machineBackgroundAgentDependencies,
     printBackgroundStatus, readBackgroundAgent, startAgentInBackground, stopAgentInBackground,
@@ -215,12 +214,6 @@ async function runAutostartVerb(word: string | undefined, dependencies: Autostar
             dependencies.printError(`Unknown autostart command "${word}". `
                 + `Valid commands: ${Object.values(AutostartVerb).join(", ")}.`);
             return EXIT_FAILED;
-    }
-}
-
-function exitUnlessOk(exitCode: number): void {
-    if (exitCode !== EXIT_OK) {
-        process.exit(exitCode);
     }
 }
 

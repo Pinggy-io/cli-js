@@ -95,5 +95,6 @@ export function printHelpMessage() {
   console.log("\nDaemon Lifecycle (also: pinggy d <command>):");
   console.log("  pinggy daemon start                                          # Start the background daemon");
   console.log("  pinggy daemon stop                                           # Stop the daemon (stops all tunnels)");
+  console.log("  pinggy daemon restart [-f]                                   # Stop the daemon and start it again. Asks while tunnels or the device agent run; -f skips the question");
   console.log("  pinggy daemon status                                         # Show daemon PID and uptime");
 }

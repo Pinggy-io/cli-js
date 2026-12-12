@@ -16,8 +16,8 @@ import {
 } from "../daemon/lifecycle/serviceInstaller.js";
 import { BackgroundAgentDependencies, isAgentRunning, readBackgroundAgent } from "./backgroundAgent.js";
 import { foregroundAgentRefusal } from "./foregroundAgent.js";
-import { EXIT_FAILED, EXIT_OK } from "./login/deviceLogin.js";
-import { Prompter, isCtrlCAtPrompt, isInteractiveTerminal, terminalPrompter } from "./login/prompts.js";
+import { EXIT_FAILED, EXIT_OK } from "../utils/exitCodes.js";
+import { Prompter, askOrCancel, isInteractiveTerminal, terminalPrompter } from "./login/prompts.js";
 
 export const AutostartVerb = {
     On: "on",
@@ -139,11 +139,8 @@ async function startAgentAfterAsking(dependencies: AutostartDependencies): Promi
     }
 
     dependencies.print(NO_SAVED_AGENT_MESSAGE);
-    let answer: string;
-    try {
-        answer = await dependencies.prompter.ask(START_AGENT_QUESTION);
-    } catch (err) {
-        if (!isCtrlCAtPrompt(err)) throw err;
+    const answer = await askOrCancel(dependencies.prompter, START_AGENT_QUESTION);
+    if (answer === null) {
         dependencies.print(pico.yellow("Cancelled. Nothing changed."));
         return EXIT_FAILED;
     }
