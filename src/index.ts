@@ -26,6 +26,15 @@ export type { DeviceAgentError, DeviceAgentStatus } from "./daemon/ipc/ipcRoutes
 export { DeviceAgentState } from "./daemon/ipc/ipcRoutes.js";
 export { enablePackageLogging } from "./logger.js";
 export {
+  DeviceSignIn, DeviceSignInStep, canSubmitSignInCodeAgain, isWrongSignInCode,
+} from "./devices/login/deviceSignIn.js";
+export type {
+  DeviceSignInOptions,
+  DeviceSignInResult,
+  DeviceSignInStepType,
+} from "./devices/login/deviceSignIn.js";
+export { DeviceLoginApiError } from "./devices/login/loginApi.js";
+export {
   getRemoteManagementState,
   initiateRemoteManagement,
   startRemoteManagement,
