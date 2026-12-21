@@ -65,7 +65,7 @@ export const cliOptions = {
   '_daemon-child': { type: 'boolean' as const, description: 'Internal: daemon child process marker', hidden: true },
   // Internal: the detached process that checks for a release and installs it.
   '_update-child': { type: 'boolean' as const, description: 'Internal: background updater marker', hidden: true },
-  // Internal: prints IPC_VERSION, so an updater can compare a downloaded binary with a running daemon.
+  // Internal: prints MIN_IPC_VERSION, so an updater can tell whether a downloaded binary accepts a running daemon.
   '_ipc-version': { type: 'boolean' as const, description: 'Internal: print the IPC protocol version', hidden: true },
 
   // Misc

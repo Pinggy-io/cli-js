@@ -5,7 +5,14 @@ const { runBinary } = require('../lib/updates.cjs');
 const TUNNEL_NAME = 'e2e-previous-daemon';
 
 // After an update the CLI is newer than the daemon until the daemon restarts. The candidate must work with the last
-// release's daemon, or report the IPC mismatch. Run with PINGGY_E2E_PREVIOUS_BINARY set to that release's binary.
+// release's daemon. Only a candidate whose oldest IPC version (MIN_IPC_VERSION) the daemon does not speak may refuse
+// it, with the mismatch message. Run with PINGGY_E2E_PREVIOUS_BINARY set to that release's binary.
+
+// Daemons before 0.5.7 write no ipcVersion and speak v1. Daemons before 0.7.3 write no ipcMaxVersion.
+function daemonSpeaks(info, version) {
+  const oldest = info.ipcVersion ?? 1;
+  return oldest <= version && version <= (info.ipcMaxVersion ?? oldest);
+}
 module.exports = {
   name: 'daemon-previous-release',
   async run() {
@@ -18,10 +25,10 @@ module.exports = {
     await waitForDaemonInfo(8000);
 
     try {
-      const candidateIpc = Number(runBinary(getBinary(), ['--_ipc-version']).stdout.trim());
+      const candidateOldestIpc = Number(runBinary(getBinary(), ['--_ipc-version']).stdout.trim());
       const ps = await runSubcommand(['ps']);
 
-      if (readDaemonInfo().ipcVersion !== candidateIpc) {
+      if (!daemonSpeaks(readDaemonInfo(), candidateOldestIpc)) {
         if (!/different Pinggy CLI version/i.test(ps.combined)) {
           throw new Error(`a different IPC version should report the mismatch: ${ps.combined}`);
         }

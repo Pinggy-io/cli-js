@@ -19,7 +19,7 @@ import { getRemoteManagementState, initiateRemoteManagement, closeRemoteManageme
 import { buildAndStartTunnel } from "./cli/buildAndStartTunnel.js";
 import { isSubcommand, handleSubcommand } from "./cli/subcommand/subcommands.js";
 import { runDaemonChild, DaemonHandle, RunDaemonOptions, DaemonInfo } from "./daemon/lifecycle/daemonChild.js";
-import { DaemonHost, IPC_VERSION } from "./daemon/ipc/ipcRoutes.js";
+import { DaemonHost, MIN_IPC_VERSION } from "./daemon/ipc/ipcRoutes.js";
 import { ensureDaemonRunning, getActiveTunnelSummaries, getDaemonInfo, getInProcessDaemonHandle, isDaemonRunning, ActiveTunnelSummary } from "./daemon/lifecycle/daemonManager.js";
 
 export { TunnelManager, TunnelOperations, TunnelResponse, enablePackageLogging, getRemoteManagementState, initiateRemoteManagement, closeRemoteManagement, RemoteManagementUnauthorizedError };
@@ -44,7 +44,7 @@ async function main() {
         }
 
         if (values["_ipc-version"]) {
-            CLIPrinter.print(String(IPC_VERSION));
+            CLIPrinter.print(String(MIN_IPC_VERSION));
             return;
         }
 

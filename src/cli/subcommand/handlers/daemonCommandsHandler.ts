@@ -10,7 +10,7 @@
 import CLIPrinter from "../../../utils/printer.js";
 import pico from "picocolors";
 import { getAutoStartConfigs } from "../../configStore.js";
-import { startDaemon, stopDaemon, getDaemonInfo, isDaemonRunning, daemonIpcVersion, isIpcCompatible, ipcMismatchMessage } from "../../../daemon/lifecycle/daemonManager.js";
+import { startDaemon, stopDaemon, getDaemonInfo, isDaemonRunning, daemonIpcLabel, isIpcCompatible, ipcMismatchMessage } from "../../../daemon/lifecycle/daemonManager.js";
 import { DaemonHost } from "../../../daemon/ipc/ipcRoutes.js";
 import { AUTOSTART_OFF_COMMAND, AUTOSTART_ON_COMMAND } from "../../../daemon/lifecycle/serviceInstaller.js";
 import { printDaemonHelp } from "../../../utils/helpMessages.js";
@@ -192,7 +192,7 @@ async function handleDaemonStatus(): Promise<void> {
     CLIPrinter.print(`  Started:   ${info.startedAt}`);
     CLIPrinter.print(`  Uptime:    ${uptimeStr}`);
     CLIPrinter.print(`  Host:      ${info.host === DaemonHost.APP ? "Pinggy app" : "standalone (CLI)"}`);
-    CLIPrinter.print(`  IPC:       v${daemonIpcVersion(info)}`);
+    CLIPrinter.print(`  IPC:       ${daemonIpcLabel(info)}`);
     if (!isIpcCompatible(info)) {
         CLIPrinter.print(pico.yellow(`  Warning:   ${ipcMismatchMessage(info)}`));
     }

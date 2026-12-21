@@ -231,7 +231,7 @@ describe('runDaemonRestart', () => {
         const cli = harness({ started: { ...NEW_DAEMON, ipcVersion: IPC_VERSION + 1 } });
         expect(await cli.run(FORCE)).toBe(EXIT_FAILED);
         expect(cli.printed).toContain(`error: The new daemon, PID 4343, runs another version than this pinggy `
-            + `(daemon IPC v${IPC_VERSION + 1}, this CLI expects v${IPC_VERSION}).`);
+            + `(daemon IPC v${IPC_VERSION + 1}, this CLI speaks v${IPC_VERSION}).`);
     });
 
     test('in a device terminal the daemon opened, it asks, then a detached restart takes over', async () => {

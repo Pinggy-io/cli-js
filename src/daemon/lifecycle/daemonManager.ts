@@ -8,7 +8,7 @@ import path from "node:path";
 import { SpawnOptions, StdioOptions, spawn } from "node:child_process";
 import { getDaemonInfoPath, getDaemonLockPath, getDaemonLogPath } from "../../utils/configDir.js";
 import { DaemonInfo, DaemonHandle } from "./daemonChild.js";
-import { DaemonHost, IPC_VERSION, SessionMode, ShutdownStatus } from "../ipc/ipcRoutes.js";
+import { DaemonHost, IPC_VERSION, MIN_IPC_VERSION, SessionMode, ShutdownStatus } from "../ipc/ipcRoutes.js";
 import { logger } from "../../logger.js";
 import { ClientOrigin } from "../ipc/ipcClient.js";
 import type { TunnelResponseV2 } from "../../remote_management/handler.js";
@@ -91,34 +91,64 @@ export function isDaemonRunning(): boolean {
 }
 
 /**
- * IPC version the daemon reported. Builds that predate the field wrote none;
- * treat those as version 0.
+ * Daemons from 0.5.0 to 0.5.6 write no `ipcVersion`. 0.5.7 added the field and changed no route, so they speak v1.
+ * The Pinggy app up to 1.3.0 runs such a daemon.
  */
+const IPC_VERSION_OF_UNVERSIONED_DAEMON = 1;
+
+/** Oldest IPC version the daemon speaks. */
 export function daemonIpcVersion(info: DaemonInfo): number {
-    return info.ipcVersion ?? 0;
+    return info.ipcVersion ?? IPC_VERSION_OF_UNVERSIONED_DAEMON;
 }
 
+/** Newest IPC version the daemon speaks. Daemons before 0.7.3 speak 1 version and write only `ipcVersion`. */
+function daemonIpcMaxVersion(info: DaemonInfo): number {
+    return info.ipcMaxVersion ?? daemonIpcVersion(info);
+}
+
+/** True when the daemon speaks IPC `version`. */
+export function daemonSpeaksIpcVersion(info: DaemonInfo, version: number): boolean {
+    return daemonIpcVersion(info) <= version && version <= daemonIpcMaxVersion(info);
+}
+
+/** True when this build and the daemon speak at least 1 IPC version in common. */
 export function isIpcCompatible(info: DaemonInfo): boolean {
-    return daemonIpcVersion(info) === IPC_VERSION;
+    return daemonIpcVersion(info) <= IPC_VERSION && daemonIpcMaxVersion(info) >= MIN_IPC_VERSION;
 }
 
-/** "daemon IPC v3, this CLI expects v4": the 2 versions an IPC mismatch message names. */
+function versionRange(min: number, max: number): string {
+    return min === max ? `v${min}` : `v${min}-v${max}`;
+}
+
+/** "v1", or "v1-v2" for a daemon that speaks 2 versions. */
+export function daemonIpcLabel(info: DaemonInfo): string {
+    return versionRange(daemonIpcVersion(info), daemonIpcMaxVersion(info));
+}
+
+/** "daemon IPC v3, this CLI speaks v4": the versions an IPC mismatch message names. */
 export function describeIpcVersions(info: DaemonInfo): string {
-    return `daemon IPC v${daemonIpcVersion(info)}, this CLI expects v${IPC_VERSION}`;
+    return `daemon IPC ${daemonIpcLabel(info)}, this CLI speaks ${versionRange(MIN_IPC_VERSION, IPC_VERSION)}`;
 }
 
 /**
- * Human-readable explanation of an IPC version mismatch, with the fix.
- * A daemon left behind by an older or newer CLI build keeps running after
- * an upgrade; the user has to restart it to pick up the new code.
+ * Explains an IPC version mismatch, with the fix. A daemon keeps the code it started with, so after an update of the
+ * CLI or the app the 2 can speak no common version. The older side has to change: restarting a newer daemon from this
+ * older copy would only make the newer CLI or app refuse it.
  */
 export function ipcMismatchMessage(info: DaemonInfo): string {
     const versions = describeIpcVersions(info);
+    const daemonIsOlder = daemonIpcMaxVersion(info) < MIN_IPC_VERSION;
     if (info.host === DaemonHost.APP) {
-        return `The Pinggy app is running a daemon from a different version (${versions}). Update or restart the Pinggy app.`;
+        return daemonIsOlder
+            ? `The Pinggy app is running a daemon from an older version (${versions}). Update or restart the Pinggy app.`
+            : `The Pinggy app is running a daemon from a newer version (${versions}). Update pinggy with "pinggy update".`;
     }
-    return `A daemon from a different Pinggy CLI version is running (PID ${info.pid}; ${versions}). `
-        + `Run "${DAEMON_RESTART_COMMAND}" and retry. This stops all running tunnels.`;
+    if (daemonIsOlder) {
+        return `A daemon from a different Pinggy CLI version is running (PID ${info.pid}; ${versions}). `
+            + `Run "${DAEMON_RESTART_COMMAND}" and retry. This stops all running tunnels.`;
+    }
+    return `A daemon from a newer Pinggy CLI version is running (PID ${info.pid}; ${versions}). `
+        + `Update this copy with "pinggy update" and retry.`;
 }
 
 /**
@@ -304,7 +334,8 @@ export async function ensureDaemonRunning(): Promise<DaemonInfo> {
                 port: handle.port,
                 startedAt: new Date().toISOString(),
                 host: DaemonHost.APP,
-                ipcVersion: IPC_VERSION,
+                ipcVersion: MIN_IPC_VERSION,
+                ipcMaxVersion: IPC_VERSION,
             }
         );
     }

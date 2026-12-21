@@ -60,9 +60,9 @@ A change to a separate case needs the same change in its combined case.
 | `daemon-restart` | `full` suite, live tunnels. With 2 tunnels running and no terminal, `daemon restart` exits 1 and names `-f`. With `-f`, the auto-start tunnel starts again under the same config ID, and the detached tunnel that is not auto-start stays stopped |
 | `daemon-status` | `pinggy daemon status` reports PID/port matching `daemon.json` and uptime grows between calls |
 | `daemon-stale-pid` | A pre-existing `daemon.json` with a dead PID is detected and removed on next status query |
-| `daemon-ipc-mismatch` | A live daemon with a missing or foreign `ipcVersion` is refused with a restart hint; `daemon status` shows the warning. `daemon restart -f` refuses a daemon the Pinggy app runs |
+| `daemon-ipc-mismatch` | A daemon whose `daemon.json` has no `ipcVersion`, as 0.5.0 to 0.5.6 write it, serves `ps`. A live daemon on an IPC version this build does not speak is refused: an older one with a restart hint, a newer one with an update hint; `daemon status` shows the warning. `daemon restart -f` refuses a daemon the Pinggy app runs |
 
-`daemon-version-notice` and `daemon-previous-release` cover a daemon left on an older build. The 2nd one skips unless `PINGGY_E2E_PREVIOUS_BINARY` names the last release's binary.
+`daemon-version-notice` and `daemon-previous-release` cover a daemon left on an older build. The 2nd one fails when the candidate refuses a daemon that speaks the candidate's oldest IPC version, and skips unless `PINGGY_E2E_PREVIOUS_BINARY` names the last release's binary.
 
 ### Updates
 

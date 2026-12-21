@@ -5,15 +5,42 @@ const {
   sandbox,
   runSubcommand,
   stripAnsi,
+  startDaemon,
+  stopDaemon,
 } = require('../lib/framework.cjs');
 
-// Simulates a daemon left behind by a different CLI build: a live PID whose
-// daemon.json carries a foreign (or missing) ipcVersion. Every daemon-facing
-// command must refuse with the mismatch message and leave daemon.json alone.
+// 0.5.0 to 0.5.6, and the Pinggy app up to 1.3.0, write only these fields. They serve the v1 routes.
+const UNVERSIONED_FIELDS = ['pid', 'port', 'startedAt', 'host'];
+
+// A real daemon whose daemon.json looks like one from 0.5.6: every command must use it.
+async function expectUnversionedDaemonUsed() {
+  const info = await startDaemon();
+  try {
+    const legacy = Object.fromEntries(UNVERSIONED_FIELDS.filter((key) => key in info).map((key) => [key, info[key]]));
+    fs.writeFileSync(sandbox.daemonJsonPath(), JSON.stringify(legacy), 'utf-8');
+
+    const ps = await runSubcommand(['ps']);
+    const psOut = stripAnsi(ps.combined);
+    if (ps.code !== 0 || /daemon IPC/.test(psOut)) {
+      throw new Error(`ps should use a daemon.json with no ipcVersion; exit=${ps.code} out: ${psOut.slice(0, 400)}`);
+    }
+    const status = await runSubcommand(['daemon', 'status']);
+    const statusOut = stripAnsi(status.combined);
+    if (!/IPC:\s*v1\b/.test(statusOut) || /Warning:/.test(statusOut)) {
+      throw new Error(`daemon status should show IPC v1 and no warning; got: ${statusOut.slice(0, 500)}`);
+    }
+  } finally {
+    await stopDaemon();
+  }
+}
+
+// A live PID whose daemon.json names IPC versions this build does not speak. Every daemon-facing command must
+// refuse with the mismatch message and leave daemon.json alone.
 module.exports = {
   name: 'daemon-ipc-mismatch',
   async run() {
     sandbox.reset();
+    await expectUnversionedDaemonUsed();
 
     // A live process that is not a daemon. Its PID passes the liveness check.
     const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -26,12 +53,12 @@ module.exports = {
     );
 
     try {
-      // Old build: no ipcVersion field at all.
-      writeInfo({});
+      // Older build: speaks only a version below MIN_IPC_VERSION.
+      writeInfo({ ipcVersion: 0 });
       const ps = await runSubcommand(['ps']);
       const psOut = stripAnsi(ps.combined);
       if (!/different Pinggy CLI version/i.test(psOut) || !/daemon IPC v0/.test(psOut)) {
-        throw new Error(`ps did not report IPC mismatch for legacy daemon.json; got: ${psOut.slice(0, 400)}`);
+        throw new Error(`ps did not report IPC mismatch for an older daemon; got: ${psOut.slice(0, 400)}`);
       }
       if (!/pinggy daemon restart/.test(psOut)) {
         throw new Error(`ps mismatch message lacks the fix hint; got: ${psOut.slice(0, 400)}`);
@@ -44,7 +71,7 @@ module.exports = {
       writeInfo({ ipcVersion: 9999 });
       const start = await runSubcommand(['daemon', 'start']);
       const startOut = stripAnsi(start.combined);
-      if (start.code === 0 || !/daemon IPC v9999/.test(startOut)) {
+      if (start.code === 0 || !/daemon IPC v9999/.test(startOut) || !/pinggy update/.test(startOut)) {
         throw new Error(`daemon start should fail on IPC mismatch; exit=${start.code} out: ${startOut.slice(0, 400)}`);
       }
 

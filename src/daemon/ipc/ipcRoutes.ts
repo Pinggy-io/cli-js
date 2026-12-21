@@ -13,14 +13,23 @@ import { TunnelOrigin } from "../../tunnel_manager/TunnelManager.js";
 import type { TunnelUsageType } from "@pinggy/pinggy";
 
 /**
- * IPC protocol version shared by the CLI and the daemon.
- * The daemon stamps it into daemon.json and returns it from GET /ping.
- * The CLI refuses to talk to a daemon whose version differs.
+ * Newest IPC protocol version this build speaks, as a CLI and as a daemon.
+ * The daemon writes it to daemon.json as `ipcMaxVersion` and returns it from GET /ping.
  *
- * Bump this whenever a route's request or response shape, or the WebSocket
- * protocol, changes in a way an older peer cannot handle.
+ * A new route or a new optional field needs no bump: a client tells an older daemon by its 404 (`IPCHttpError`).
+ * Bump it only for a change an older peer cannot handle, and keep the older protocol working while
+ * `MIN_IPC_VERSION` still names it.
  */
 export const IPC_VERSION = 1;
+
+/**
+ * Oldest IPC protocol version this build still speaks, as a CLI and as a daemon.
+ * The daemon writes it to daemon.json as `ipcVersion`, the field every release checks.
+ *
+ * CLI and app releases 0.5.7 to 0.7.2 accept a daemon only when `ipcVersion` is exactly 1. Raising this makes every
+ * one of them refuse the daemon, and makes this build refuse their daemons.
+ */
+export const MIN_IPC_VERSION = 1;
 
 export const Route = {
     Ping:               "GET /ping",
@@ -55,7 +64,10 @@ export interface PingResponse {
     status: string;
     pid: number;
     uptime: number;
+    /** Oldest IPC version the daemon speaks. */
     ipcVersion: number;
+    /** Newest IPC version the daemon speaks. Absent from daemons before 0.7.3. */
+    ipcMaxVersion?: number;
 }
 
 export type ListTunnelsResponse = (TunnelResponseV2 & { mode?: SessionMode })[] | ErrorResponse;

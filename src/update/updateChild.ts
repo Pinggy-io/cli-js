@@ -5,7 +5,7 @@
  */
 import fs from "node:fs";
 import os from "node:os";
-import { daemonIpcVersion, getDaemonInfo } from "../daemon/lifecycle/daemonManager.js";
+import { daemonIpcLabel, daemonSpeaksIpcVersion, getDaemonInfo } from "../daemon/lifecycle/daemonManager.js";
 import { DaemonInfo } from "../daemon/lifecycle/daemonChild.js";
 import { ensurePinggyLogDir, getUpdateLogPath } from "../utils/configDir.js";
 import { errorMessage, getVersion } from "../utils/util.js";
@@ -85,7 +85,8 @@ async function releaseIsReady(tag: string, environment: UpdateChildEnvironment):
 
 function daemonStillDiffers(state: UpdateState, environment: UpdateChildEnvironment): boolean {
     const daemon = environment.liveDaemon();
-    return daemon !== null && daemonIpcVersion(daemon) !== state.deferredIpcVersion;
+    return daemon !== null
+        && (state.deferredIpcVersion === undefined || !daemonSpeaksIpcVersion(daemon, state.deferredIpcVersion));
 }
 
 function skipReason(latest: string, state: UpdateState, environment: UpdateChildEnvironment): string | null {
@@ -102,13 +103,18 @@ function countFailure(latest: string, environment: UpdateChildEnvironment): void
     environment.writeState({ failedVersion: latest, failedAttempts: attempts });
 }
 
-/** @returns false when the verified file must not be installed now */
+/**
+ * `--_ipc-version` prints the oldest IPC version the new binary speaks. A daemon that speaks it is one the new binary
+ * accepts.
+ *
+ * @returns false when the verified file must not be installed now
+ */
 async function holdForLiveDaemon(latest: string, target: UpdateTarget, environment: UpdateChildEnvironment): Promise<boolean> {
     const newIpcVersion = await environment.readIpcVersion(target.downloadPath);
     const daemon = environment.liveDaemon();
-    if (daemon === null || daemonIpcVersion(daemon) === newIpcVersion) return false;
+    if (daemon === null || daemonSpeaksIpcVersion(daemon, newIpcVersion)) return false;
     environment.writeState({ deferredVersion: latest, deferredIpcVersion: newIpcVersion });
-    environment.log(`Held ${latest}: the running daemon speaks IPC v${daemonIpcVersion(daemon)}, this release v${newIpcVersion}`);
+    environment.log(`Held ${latest}: the running daemon speaks IPC ${daemonIpcLabel(daemon)}, this release v${newIpcVersion} and newer`);
     return true;
 }
 
