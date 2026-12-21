@@ -19,6 +19,10 @@ import { LoginAnswer, LoginErrorType, LoginStatus } from "./login_schema.js";
  * 3. `finish` writes device.json (0600) with the file access answer. The caller then starts the device agent.
  *
  * The device token stays inside this object and device.json. Nothing here returns, prints or logs it.
+ *
+ * The Pinggy app can pass `appDeviceCode`, the `device_code` of its own login from `/oauth2/device_authorization`.
+ * The dashboard's approval then signs that app login in too, and `appSignIn` says whether it will. The app polls
+ * `/oauth2/token` for its tokens itself: none pass through here.
  */
 
 const DEFAULT_SERVER = "dashboard.pinggy.io";
@@ -46,6 +50,8 @@ export interface DeviceSignInOptions {
     manage?: string;
     /** The device's name. Without it the dashboard names the device after the hostname. */
     name?: string;
+    /** The Pinggy app's own login, sent as `app_device_code`. The CLI sends none. */
+    appDeviceCode?: string;
 }
 
 /** The added device, without its token. */
@@ -87,7 +93,9 @@ export class DeviceSignIn {
                         readonly email: string,
                         readonly server: string,
                         readonly matchCode: string | undefined,
-                        readonly expiresInSeconds: number) {
+                        readonly expiresInSeconds: number,
+                        /** The approval signs in the app login `appDeviceCode` named. False without one. */
+                        readonly appSignIn: boolean) {
     }
 
     /** Sends the email. Throws {@link DeviceLoginApiError}, or an error naming the dashboard it could not reach. */
@@ -107,9 +115,11 @@ export class DeviceSignIn {
             arch: os.arch(),
             agent_version: dependencies.agentVersion(),
             ...(options.name ? { name: options.name } : {}),
+            ...(options.appDeviceCode ? { app_device_code: options.appDeviceCode } : {}),
         }));
         return new DeviceSignIn(api, started.device_code, started.poll_interval_seconds * MILLIS_PER_SECOND,
-            dependencies, email, options.manage || DEFAULT_SERVER, started.match_code, started.expires_in_seconds);
+            dependencies, email, options.manage || DEFAULT_SERVER, started.match_code, started.expires_in_seconds,
+            started.app_sign_in === true);
     }
 
     /**

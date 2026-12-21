@@ -10,12 +10,15 @@ import { z } from "zod";
  * The answer to `start`. `device_code` is this CLI's handle on the sign-in, and only it holds it.
  * `match_code`, such as `KQD-WMT`, is printed here and shown on the email's approve page, so the user can tell
  * this request from someone else's. Not a secret. Optional, so a dashboard without the emailed link still works.
+ * `app_sign_in` answers an `app_device_code`: true when the approval signs that app login in too. Optional, so a
+ * dashboard without it reads as false.
  */
 export const LoginStartedSchema = z.object({
     device_code: z.string().min(1),
     match_code: z.string().min(1).optional(),
     expires_in_seconds: z.number().int().positive(),
     poll_interval_seconds: z.number().int().positive(),
+    app_sign_in: z.boolean().optional(),
 });
 export type LoginStarted = z.infer<typeof LoginStartedSchema>;
 
