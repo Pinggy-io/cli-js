@@ -251,6 +251,23 @@ describe("a live daemon on another IPC version", () => {
         await run(h);
         expect(h.installs).toEqual(["0.6.5"]);
     });
+
+    // 0.5.0 to 0.5.6 write no ipcVersion and speak v1.
+    test("a daemon that wrote no ipcVersion does not hold a v1 release", async () => {
+        const unversioned: DaemonInfo = { pid: 1, port: 1, startedAt: "" };
+        const h = harness({}, { liveDaemon: () => unversioned, readIpcVersion: () => Promise.resolve(1) });
+        await run(h);
+        expect(h.installs).toEqual(["0.6.5"]);
+    });
+
+    test("a daemon that speaks the release's oldest IPC version among others does not hold the swap", async () => {
+        const h = harness({}, {
+            liveDaemon: () => ({ ...daemon(1), ipcMaxVersion: 2 }),
+            readIpcVersion: () => Promise.resolve(2),
+        });
+        await run(h);
+        expect(h.installs).toEqual(["0.6.5"]);
+    });
 });
 
 describe("right before the swap", () => {

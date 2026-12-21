@@ -125,7 +125,7 @@ describe("where the line prints", () => {
 
     test("a different ipcVersion keeps the old error and prints no notice", async () => {
         writeDaemonJson({ ipcVersion: IPC_VERSION + 1 });
-        await expect(client().ensureDaemon()).rejects.toThrow(/different Pinggy CLI version/);
+        await expect(client().ensureDaemon()).rejects.toThrow(/newer Pinggy CLI version/);
         expect(notices).toHaveLength(0);
     });
 });

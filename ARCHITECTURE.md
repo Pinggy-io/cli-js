@@ -109,6 +109,15 @@ The `daemon.json` check only stops the CLI from spawning a child. 2 CLIs started
 
 The CLI keeps its `daemon.json` check. It reads the port from that file anyway, and it skips a process start when a daemon already runs.
 
+**IPC versions.** `daemon.json` and `GET /ping` carry 2 numbers from `src/daemon/ipc/ipcRoutes.ts`: `ipcVersion`, the oldest IPC version the daemon speaks (`MIN_IPC_VERSION`), and `ipcMaxVersion`, the newest (`IPC_VERSION`). `isIpcCompatible()` in `daemonManager.ts` accepts a daemon when its range and this build's overlap. `ensureDaemonRunning()`, `daemon status`, `daemon restart`, the device agent and the updater all use it.
+
+- A daemon from 0.5.0 to 0.5.6 writes no `ipcVersion`. It serves the same routes as v1, so it counts as v1. The Pinggy app up to 1.3.0 runs such a daemon. Before 0.7.3 the CLI read it as v0 and refused it, and so did every app from 1.3.1.
+- A daemon before 0.7.3 writes no `ipcMaxVersion`. Its newest version is its `ipcVersion`.
+- Releases 0.5.7 to 0.7.2, and the apps that bundle them, accept a daemon only when `ipcVersion` is exactly 1. So `ipcVersion` stays 1 while the daemon serves the v1 routes.
+- A new route or a new optional field needs no bump. A client tells an older daemon by its 404, as `olderDaemonMessage()` in `src/devices/backgroundAgent.ts` does. `src/_tests_/daemonIpcVersion.test.ts` lists every v1 route and fails when one goes.
+- An incompatible change raises `IPC_VERSION` and keeps the old protocol working. Raising `MIN_IPC_VERSION` drops the old protocol: every CLI and app that speaks only it then refuses the daemon, and the daemon refuses nothing, since only clients check.
+- The mismatch message names the side to change. An older daemon gets `pinggy daemon restart`, or "Update or restart the Pinggy app" when the app runs it. A newer daemon gets `pinggy update`: a restart from the older copy would start a daemon that the newer CLI or app refuses.
+
 **Restart.** `pinggy daemon restart` (`src/cli/subcommand/handlers/daemonRestart.ts`) is a stop, then a start:
 
 1. A daemon the Pinggy app runs is refused with exit 1. `stop` refuses it too, with exit 0.
@@ -442,7 +451,7 @@ src/
 - `TunnelStateType` (`src/types.ts`): `idle | starting | running | live | closed | exited`.
 - `FinalConfig` (`src/types.ts`): the SDK's `TunnelConfigurationV1` plus `conf?` and `saveconf?`. Used by `buildConfig.ts` and threaded through to the daemon.
 - `TunnelResponseV2` (`src/remote_management/handler.ts`): `{tunnelid, remoteurls, tunnelconfig, status, stats, greetmsg?}`. The canonical wire shape.
-- `DaemonInfo` (`src/daemon/lifecycle/daemonChild.ts`): `{pid, port, startedAt, host, ipcVersion, cliVersion, bootId}`. The contents of `daemon.json`.
+- `DaemonInfo` (`src/daemon/lifecycle/daemonChild.ts`): `{pid, port, startedAt, host, ipcVersion, ipcMaxVersion, cliVersion, bootId}`. The contents of `daemon.json`.
 - `DaemonStateTunnel` (`src/daemon/stateStore.ts`): `{tunnelId, configId, name, origin, config, mode, startedAt}`. Crash recovery row.
 
 ## 12. Singletons and listener maps
@@ -588,7 +597,7 @@ The daemon's run differs from the foreground one in 3 dependencies, passed throu
 
 **Inside the Pinggy app** `node-pty` resolves inside `app.asar`, where `spawn-helper` is not on real disk, and on macOS a spawn without its helper kills the process. `resolveNodePtyRoot()` copies the package out of an `.asar` archive the way it does out of a `pkg` snapshot, and `loadNodePty()` offers a terminal only when `hasExecutableSpawnHelper()` holds.
 
-`IPC_VERSION` stays 1: the routes are additive, and a bump would make every installed app refuse a newer CLI daemon.
+`IPC_VERSION` stays 1: the routes are additive, and an older daemon answers them with 404. Section 3, "IPC versions", has the rule.
 
 ### Modules
 
@@ -1060,7 +1069,7 @@ The CLI updates itself from GitHub releases. `pinggy update` does it on request.
 
 **Background gates, in order.** Not an explicit or print-only command, stdout is a terminal, `PINGGY_AUTO_UPDATE` is not off, not under `sudo` or in a container, the running version parses, not under `_npx`. Any pending notice prints here. Then the last check is over 24 hours old, the last attempt is over 1 hour old, not a dev checkout, no live lock, and `lastAttemptEpochSeconds` is written.
 
-**A live daemon.** A daemon keeps the code it started with. The updater reads `--_ipc-version` from the verified file. When a live daemon speaks another IPC version, the background update holds the swap, because the swap would break every daemon command until the user stops all tunnels. This costs 1 download per release.
+**A live daemon.** A daemon keeps the code it started with. The updater reads `--_ipc-version` from the verified file: the oldest IPC version the new binary speaks. When a live daemon does not speak that version, the background update holds the swap, because the swap would break every daemon command until the user stops all tunnels. This costs 1 download per release.
 
 **A release.** `publish-binaries.yml` uploads the 6 binaries, then `SHA256SUMS`. A release with no `SHA256SUMS` is unfinished, and the updater refuses it.
 

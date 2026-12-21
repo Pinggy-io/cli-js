@@ -20,6 +20,7 @@ import { errorMessage } from "../../utils/util.js";
 import {
     IPC_VERSION,
     IPCRoutes,
+    MIN_IPC_VERSION,
     ParameterizedRoutes,
     ParamRoute,
     ResolveLogPathResponse,
@@ -137,7 +138,8 @@ export class IPCServer {
                 status: "ok",
                 pid: process.pid,
                 uptime: Math.floor((Date.now() - this.startedAt) / 1000),
-                ipcVersion: IPC_VERSION,
+                ipcVersion: MIN_IPC_VERSION,
+                ipcMaxVersion: IPC_VERSION,
             }),
 
             [Route.ListTunnels]: async () => {

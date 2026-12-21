@@ -33,7 +33,7 @@ import { configuredLogLevel, forgetDeviceAgent, SavedDeviceAgent, saveDeviceAgen
 import { readForegroundAgent } from "../../devices/foregroundAgent.js";
 import { FinalConfig, isErrorResponse } from "../../types.js";
 import { errorMessage, getVersion } from "../../utils/util.js";
-import { DaemonHost, IPC_VERSION, SessionMode } from "../ipc/ipcRoutes.js";
+import { DaemonHost, IPC_VERSION, MIN_IPC_VERSION, SessionMode } from "../ipc/ipcRoutes.js";
 import { acquireDaemonLock, releaseDaemonLock } from "./daemonLock.js";
 import { currentBootId } from "./bootId.js";
 
@@ -44,8 +44,10 @@ export interface DaemonInfo {
     port: number;
     startedAt: string;
     host?: DaemonHost;
-    /** IPC protocol version the daemon speaks. Absent in daemon.json written by older builds. */
+    /** Oldest IPC protocol version the daemon speaks. Absent in daemon.json written by 0.5.6 and older. */
     ipcVersion?: number;
+    /** Newest IPC protocol version the daemon speaks. Absent in daemon.json written before 0.7.3. */
+    ipcMaxVersion?: number;
     /** The version this daemon started with. It never follows the installed binary. Absent in older builds. */
     cliVersion?: string;
     /** The OS boot ID when this daemon started. Absent in older builds, and where the OS gives none. */
@@ -462,7 +464,8 @@ export async function runDaemonChild(opts: RunDaemonOptions = {}): Promise<Daemo
             port,
             startedAt: new Date().toISOString(),
             host: daemonHost,
-            ipcVersion: IPC_VERSION,
+            ipcVersion: MIN_IPC_VERSION,
+            ipcMaxVersion: IPC_VERSION,
             cliVersion: getVersion(),
             bootId: currentBootId() ?? undefined,
         };
