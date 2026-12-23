@@ -571,6 +571,10 @@ Serve a local directory quickly over a tunnel:
 `  pinggy --serve /path/to/files`
 Optionally combine with other flags (auth, IP whitelist) as needed.
 
+Visitors can read every file under the folder, and no file above it. The file server follows symlinks, so a link inside the folder that points outside it shares its target too.
+
+The file server listens on the address the tunnel forwards to, `localhost:8000` by default, so other machines on your network cannot reach it directly.
+
 
 ## Signals and shutdown
 

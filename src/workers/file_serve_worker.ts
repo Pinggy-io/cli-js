@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "worker_threads";
-import { FileServerError, startFileServer } from "../utils/FileServer.js";
+import { FileServerError, parseForwardingAddress, startFileServer } from "../utils/FileServer.js";
 import { logger } from "../logger.js";
 import { FileServerMessage, FileServerWorkerMessage } from "./fileServerMessages.js";
 
@@ -20,11 +20,10 @@ void (async () => {
         }
         logger.debug("file_serve_worker resolved address", { address });
 
-        const match = typeof address === "string" ? address.match(/:(\d+)\/?$/) : null;
-        const portNum = match ? parseInt(match[1], 10) : undefined;
-        logger.debug("file_serve_worker resolved port", { portNum, defaultPort: portNum ?? 8080 });
+        const { host, port: portNum } = typeof address === "string" ? parseForwardingAddress(address) : {};
+        logger.debug("file_serve_worker resolved host and port", { host, portNum, defaultPort: portNum ?? 8080 });
 
-        const result = await startFileServer(dir, portNum);
+        const result = await startFileServer(dir, portNum, host);
         logger.info("file_serve_worker static file server started", { dir, port: portNum ?? 8080 });
         post({ type: FileServerMessage.Started, portNum });
         if (result.hasInvalidPath && result.error) {

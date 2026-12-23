@@ -1,13 +1,21 @@
 import { FileServerError } from "./FileServer.js"
 
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character]);
+}
+
+/** `list` is HTML: the caller escapes the names in it. */
 export function directoryListingHtml(relativePath: string, list: string): string {
+  const title = escapeHtml(relativePath);
   return (
 
     `
 <html>
     <head>
       <meta charset="utf-8" />
-      <title>Index of ${relativePath}</title>
+      <title>Index of ${title}</title>
       <style>
         body {
           font-family: sans-serif;
@@ -58,7 +66,7 @@ export function directoryListingHtml(relativePath: string, list: string): string
       </style>
     </head>
     <body>
-      <header><h1>Index of ${relativePath}</h1></header>
+      <header><h1>Index of ${title}</h1></header>
       <main>
         <ul>${list}</ul>
       </main>
@@ -131,7 +139,7 @@ export function invalidPathErrorHtml(invalidPathError: FileServerError): string 
     <body>
       <header><h1>⚠️ File Server Error</h1></header>
       <main>
-              <p>${invalidPathError.message}</p>
+              <p>${escapeHtml(invalidPathError.message)}</p>
               <p>Error Code: <code>${invalidPathError.code}</code></p>
       </main>
       <footer>
