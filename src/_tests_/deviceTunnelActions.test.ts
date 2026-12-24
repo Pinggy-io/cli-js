@@ -158,7 +158,8 @@ describe('each action reaches the right daemon route and answers on the request 
         const daemon = fakeDaemon();
         const [answer] = await act(request('restart', { tunnel_id: TUNNEL_ID }), dependencies(daemon.client).deps);
 
-        expect(daemon.calls).toEqual([{ route: 'restart', args: [TUNNEL_ID, true] }]);
+        // The list shows whether the tunnel is a shared folder, which the agent checks first.
+        expect(daemon.calls).toEqual([{ route: 'list', args: [] }, { route: 'restart', args: [TUNNEL_ID, true] }]);
         expect(answer.op).toBe('restart');
         expect(answer.payload).toEqual({ tunnel_id: TUNNEL_ID, state: 'starting' });
     });
@@ -167,7 +168,7 @@ describe('each action reaches the right daemon route and answers on the request 
         const daemon = fakeDaemon();
         const [answer] = await act(request('start', { tunnel_id: TUNNEL_ID }), dependencies(daemon.client).deps);
 
-        expect(daemon.calls).toEqual([{ route: 'restart', args: [TUNNEL_ID, true] }]);
+        expect(daemon.calls).toEqual([{ route: 'list', args: [] }, { route: 'restart', args: [TUNNEL_ID, true] }]);
         expect(answer.op).toBe('start');
         expect(answer.payload).toEqual({ tunnel_id: TUNNEL_ID, state: 'starting' });
     });
@@ -527,6 +528,10 @@ describe('the agent advertises it', () => {
         expect(buildCapabilities(true)).toContain('tunnel_control');
     });
 
+    test('advertises file_share, beside file_manager', () => {
+        expect(buildCapabilities(false)).toEqual(expect.arrayContaining(['file_manager', 'file_share']));
+    });
+
     test('tunnel_update is in the capabilities, with or without a terminal', () => {
         expect(buildCapabilities(false)).toContain('tunnel_update');
         expect(buildCapabilities(true)).toContain('tunnel_update');
@@ -575,5 +580,127 @@ describe('the real machine', () => {
 
         expect((client as IPCClient).getPort()).toBe(4242);
         expect(fs.existsSync(getDaemonInfoPath())).toBe(false);
+    });
+});
+
+describe('a shared folder', () => {
+    const FOLDER = '/home/alice/share';
+
+    function shareConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+        return dashboardConfig({
+            forwarding: [{ type: 'http', address: 'localhost:0' }],
+            basicAuth: [{ username: 'alice', password: 'm4t-silver-lake' }],
+            optional: { serve: FOLDER, serveUpload: true, serveShare: true },
+            ...overrides,
+        });
+    }
+
+    function statsOf(isDirectory: boolean): fs.Stats {
+        return { isDirectory: () => isDirectory } as fs.Stats;
+    }
+
+    function missing(code: string): Error {
+        return Object.assign(new Error(code), { code });
+    }
+
+    /** Dependencies whose file access answer and folder `stat` the test sets. */
+    function shareDependencies(client: TunnelDaemonClient, accessAllowed: boolean,
+                               stat: () => Promise<fs.Stats>) {
+        const statted: string[] = [];
+        const { deps } = dependencies(client);
+        deps.fileShareChecks = {
+            fileAccessAllowed: () => accessAllowed,
+            stat: (target: string) => {
+                statted.push(target);
+                return stat();
+            },
+        };
+        return { deps, statted };
+    }
+
+    test('starts when file access is on and the folder is there', async () => {
+        const daemon = fakeDaemon();
+        const { deps, statted } = shareDependencies(daemon.client, true, () => Promise.resolve(statsOf(true)));
+
+        const [answer] = await act(request('start', { source: 'dashboard', config: shareConfig() }), deps);
+
+        expect(statted).toEqual([FOLDER]);
+        expect(daemon.calls.map((call) => call.route)).toEqual(['start']);
+        expect(answer.payload).toEqual({ tunnel_id: 'new-tunnel-id', state: 'starting' });
+    });
+
+    test('refuses with file_access_off while file access is off, and asks no daemon', async () => {
+        const daemon = fakeDaemon();
+        const { deps, statted } = shareDependencies(daemon.client, false, () => Promise.resolve(statsOf(true)));
+
+        const [answer] = await act(request('start', { source: 'dashboard', config: shareConfig() }), deps);
+
+        expect(errorCodeOf(answer)).toBe('file_access_off');
+        expect(statted).toEqual([]);
+        expect(daemon.calls).toEqual([]);
+    });
+
+    test.each([['ENOENT'], ['ENOTDIR']])('refuses with path_not_found when stat fails with %s', async (code) => {
+        const daemon = fakeDaemon();
+        const { deps } = shareDependencies(daemon.client, true, () => Promise.reject(missing(code)));
+
+        const [answer] = await act(request('start', { source: 'dashboard', config: shareConfig() }), deps);
+
+        expect(errorCodeOf(answer)).toBe('path_not_found');
+        expect(daemon.calls).toEqual([]);
+    });
+
+    test('refuses with not_a_directory when the path is a file', async () => {
+        const daemon = fakeDaemon();
+        const { deps } = shareDependencies(daemon.client, true, () => Promise.resolve(statsOf(false)));
+
+        const [answer] = await act(request('start', { source: 'dashboard', config: shareConfig() }), deps);
+
+        expect(errorCodeOf(answer)).toBe('not_a_directory');
+        expect(daemon.calls).toEqual([]);
+    });
+
+    test('refuses a restart of a listed shared folder whose folder went away', async () => {
+        const listed = { ...listedTunnel(TUNNEL_ID, DASHBOARD_CONFIG_ID), tunnelconfig: shareConfig() };
+        const daemon = fakeDaemon({ list: [listed] });
+        const { deps } = shareDependencies(daemon.client, true, () => Promise.reject(missing('ENOENT')));
+
+        const [answer] = await act(request('restart', { tunnel_id: TUNNEL_ID }), deps);
+
+        expect(errorCodeOf(answer)).toBe('path_not_found');
+        expect(daemon.calls.map((call) => call.route)).toEqual(['list']);
+    });
+
+    test('checks an update that keeps the forwarding to localhost:0', async () => {
+        const daemon = fakeDaemon();
+        const { deps } = shareDependencies(daemon.client, false, () => Promise.resolve(statsOf(true)));
+
+        const [answer] = await act(request('update', { source: 'dashboard', config: shareConfig() }), deps);
+
+        expect(errorCodeOf(answer)).toBe('file_access_off');
+        expect(daemon.calls).toEqual([]);
+    });
+
+    test('lets through an update to another address, which makes it an ordinary tunnel', async () => {
+        const daemon = fakeDaemon();
+        const { deps, statted } = shareDependencies(daemon.client, false, () => Promise.resolve(statsOf(true)));
+        const ordinary = shareConfig({ forwarding: [{ type: 'http', address: 'localhost:3000' }] });
+
+        const [answer] = await act(request('update', { source: 'dashboard', config: ordinary }), deps);
+
+        expect(statted).toEqual([]);
+        expect(daemon.calls.map((call) => call.route)).toEqual(['list', 'update']);
+        expect(errorCodeOf(answer)).toBeUndefined();
+    });
+
+    test('never checks a hand-run --serve config, which has no serveShare', async () => {
+        const daemon = fakeDaemon();
+        const { deps, statted } = shareDependencies(daemon.client, false, () => Promise.resolve(statsOf(true)));
+        const serveOnly = dashboardConfig({ optional: { serve: FOLDER } });
+
+        const [answer] = await act(request('start', { source: 'dashboard', config: serveOnly }), deps);
+
+        expect(statted).toEqual([]);
+        expect(errorCodeOf(answer)).toBeUndefined();
     });
 });

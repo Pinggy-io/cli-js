@@ -115,12 +115,16 @@ class GatedFileStream extends Readable {
 /**
  * 1 zip of `items`, in order. Read it with {@link pieces}. {@link destroy} stops it and closes the file being read.
  * A folder's entry must come before the entries inside it.
+ *
+ * Every entry is stored with its size known, so `yazl` knows the zip's exact size before a byte is read:
+ * {@link totalBytes}.
  */
 export class ZipWriter {
     private readonly zipFile = new yazl.ZipFile();
     private readonly output: Readable;
     private currentFile: GatedFileStream | null = null;
     private failure: Error | null = null;
+    private calculatedTotalBytes: number | null = null;
 
     constructor(items: ZipItem[], private readonly transferrer: FileSystemTransferrer) {
         this.output = this.zipFile.outputStream as Readable;
@@ -128,7 +132,16 @@ export class ZipWriter {
         for (const item of items) {
             this.add(item);
         }
-        this.zipFile.end();
+        // yazl calls back within end(), since no entry waits for a size. @types/yazl leaves out the size argument.
+        const onTotalBytes = (totalBytes: number) => {
+            this.calculatedTotalBytes = totalBytes;
+        };
+        this.zipFile.end({} as yazl.EndOptions, onTotalBytes as unknown as () => void);
+    }
+
+    /** The zip's size in bytes, or null when `yazl` could not tell it in advance. */
+    get totalBytes(): number | null {
+        return this.calculatedTotalBytes === null || this.calculatedTotalBytes < 0 ? null : this.calculatedTotalBytes;
     }
 
     /** The zip's bytes as they are written. Throws what stopped it, a {@link FileChangedError} or a read's failure. */

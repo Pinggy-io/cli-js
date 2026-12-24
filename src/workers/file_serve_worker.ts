@@ -2,12 +2,18 @@ import { parentPort, workerData } from "worker_threads";
 import { FileServerError, parseForwardingAddress, startFileServer } from "../utils/FileServer.js";
 import { logger } from "../logger.js";
 import { FileServerMessage, FileServerWorkerMessage } from "./fileServerMessages.js";
+import { FileShareWorkerData, runFileShareWorker } from "./fileShareWorker.js";
 
 function post(msg: FileServerWorkerMessage): void {
     parentPort?.postMessage(msg);
 }
 
 void (async () => {
+    // A shared folder from the dashboard's file_share tool. Every other `serve` keeps the file server below.
+    if (workerData?.share === true) {
+        await runFileShareWorker(workerData as FileShareWorkerData);
+        return;
+    }
     try {
         const { dir, forwarding } = workerData;
         logger.debug("file_serve_worker received workerData", { dir, forwarding: JSON.stringify(forwarding) });
