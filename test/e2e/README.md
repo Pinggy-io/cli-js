@@ -103,7 +103,7 @@ Against a local release server. `update-self` and half of `update-background` sk
 
 | Case | Verifies |
 |---|---|
-| `serve` | `--serve <dir>` static file mode returns the expected HTML over the tunnel |
+| `serve` | `--serve <dir>` static file mode returns the expected HTML over the tunnel, and refuses `..%2f` paths to a file outside `<dir>` |
 | `headers` | `a:` adds, `u:` updates, `r:` removes request headers. `x:xff` reaches the SDK config |
 | `basic-auth` | `b:user:pass` returns 401 for no/wrong creds and 200 for correct |
 | `bearer-auth` | `k:TOKEN` returns 401 without bearer and 200 with `Authorization: Bearer TOKEN` |
