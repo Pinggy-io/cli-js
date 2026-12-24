@@ -25,7 +25,13 @@ import { fileURLToPath } from "node:url";
 import CLIPrinter from "../utils/printer.js";
 import { errorMessage, getRandomId } from "../utils/util.js";
 import { getTunnelLogPath } from "../utils/configDir.js";
-import { FileServerMessage, FileServerWorkerMessage } from "../workers/fileServerMessages.js";
+import {
+    FileServerCommand, FileServerMessage, FileServerWorkerMessage,
+} from "../workers/fileServerMessages.js";
+import {
+    FileShareSettings, MESSAGE_SHARE_NEEDS_PASSWORD, fileShareOf, forwardsToFreePort, hasBasicAuth,
+    withForwardingPort, withoutFileShare,
+} from "../utils/fileShareConfig.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +46,21 @@ function mapToSdkLogLevel(level: string): SdkLogLevel {
 }
 
 const STATS_HISTORY_LIMIT = 100;
+/** How long a shared folder's file server gets to listen, and to close after `stop`. */
+const SHARE_SERVER_START_TIMEOUT_MILLIS = 10_000;
+const SHARE_SERVER_STOP_TIMEOUT_MILLIS = 5_000;
+const MESSAGE_SHARE_SERVER_LOST = "The shared folder's file server stopped.";
+const MESSAGE_SHARE_SERVER_NO_START = "The shared folder's file server did not start.";
+
+/**
+ * A shared folder's file server, in its own worker. It listens before the tunnel starts, and the tunnel forwards to
+ * {@link port}.
+ */
+export interface ShareServerHandle {
+    port: number;
+    /** Asks the worker to close and delete unfinished batches, and ends it after 5 s. */
+    stop(): Promise<void>;
+}
 
 /** Who asked the daemon for a tunnel. `device` is the device agent, acting for the dashboard's device page. */
 export type TunnelOrigin = "app" | "cli" | "remote" | "device";
@@ -54,6 +75,13 @@ export interface ManagedTunnel {
     serveWorker?: Worker | null;
     warnings?: Warning[];
     serve?: string;
+    /**
+     * Set for a shared folder from the dashboard's `file_share` tool (`fileShareConfig.ts`). Its file server is
+     * {@link shareServer}, never {@link serveWorker}. {@link tunnelConfig} keeps the forwarding to `localhost:0`, so
+     * each start gets a free port again.
+     */
+    share?: FileShareSettings | null;
+    shareServer?: ShareServerHandle | null;
     isStopped?: boolean;
     isStopping?: boolean;
     /**
@@ -255,6 +283,18 @@ export class TunnelManager implements ITunnelManager {
         // all pass through here, so this covers the CLI, the app, autostart, crash
         // recovery and remote management. See ARCHITECTURE.md section 17.
         const tunnelConfig: TunnelConfigurationV1 = { ...params.originalConfig, maxReconnectAttempts: 0 };
+        // A shared folder's file server listens first: the tunnel forwards to the free port it got.
+        const share = fileShareOf(tunnelConfig);
+        let shareServer: ShareServerHandle | null = null;
+        let instanceConfig = tunnelConfig;
+        if (share) {
+            if (!hasBasicAuth(tunnelConfig)) {
+                throw new Error(MESSAGE_SHARE_NEEDS_PASSWORD);
+            }
+            shareServer = await this.startShareServer(share, params.tunnelid);
+            const forwarding = withForwardingPort(tunnelConfig.forwarding, shareServer.port);
+            instanceConfig = { ...tunnelConfig, forwarding };
+        }
         const tunnelLogName = params.tunnelName || tunnelConfig?.name;
         const tunnelLogPath = getTunnelLogPath(params.tunnelid, params.origin, tunnelLogName);
         maybeRotate(tunnelLogPath);
@@ -266,7 +306,7 @@ export class TunnelManager implements ITunnelManager {
         let instance;
         try {
             logger.debug("Creating tunnel instance with processed config", tunnelConfig);
-            instance = await TunnelInstance.create(tunnelConfig, {
+            instance = await TunnelInstance.create(instanceConfig, {
                 enabled: loggingEnabled,
                 logLevel: mapToSdkLogLevel(getLogLevel()),
                 logFilePath: tunnelLogPath,
@@ -275,6 +315,7 @@ export class TunnelManager implements ITunnelManager {
         } catch (e) {
             logger.error("Error creating tunnel instance:", e);
             detachTunnelLogger(params.tunnelid);
+            await shareServer?.stop();
             throw e;
         }
 
@@ -288,6 +329,8 @@ export class TunnelManager implements ITunnelManager {
             instance,
             tunnelConfig,
             serve: params.serve,
+            share,
+            shareServer,
             warnings: [],
             isStopped: false,
             createdAt: now,
@@ -347,13 +390,14 @@ export class TunnelManager implements ITunnelManager {
             managed.instance.stop().catch((e) => {
                 logger.debug("Stop after failed start", { tunnelId, error: errorMessage(e) });
             });
+            void this.stopShareServer(managed);
             throw error;
         }
 
         logger.info("Tunnel started", { tunnelId, urls });
 
         logger.info("Checking serve config for tunnel", { tunnelId, serve: managed.serve });
-        if (managed.serve) {
+        if (managed.serve && !managed.share) {
             this.startStaticFileServer(managed)
         } else {
             logger.debug("No serve path configured, skipping static file server", { tunnelId });
@@ -404,6 +448,7 @@ export class TunnelManager implements ITunnelManager {
                 logger.info("terminating serveWorker");
                 void managed.serveWorker.terminate();
             }
+            void this.stopShareServer(managed);
             this.tunnelStats.delete(tunnelId);
             this.tunnelStatsListeners.delete(tunnelId);
             // Remove runtime-only tracking data
@@ -698,7 +743,12 @@ export class TunnelManager implements ITunnelManager {
         if (managed.isStopped) {
             return Promise.resolve(managed.tunnelConfig!);
         }
-        return Promise.resolve(<TunnelConfigurationV1>managed.instance.getConfig());
+        const config = Promise.resolve(<TunnelConfigurationV1>managed.instance.getConfig());
+        if (!managed.share) {
+            return config;
+        }
+        // A shared folder reports `localhost:0`, not this run's port: an update that sends it back keeps the folder.
+        return config.then((running) => ({ ...running, forwarding: managed.tunnelConfig!.forwarding }));
     }
 
     /**
@@ -742,6 +792,7 @@ export class TunnelManager implements ITunnelManager {
 
     /** Stops the instance being replaced, and marks it stopped so no reader calls it again. */
     private async stopForRebuild(managed: ManagedTunnel): Promise<void> {
+        await this.stopShareServer(managed);
         if (managed.isStopped) {
             return;
         }
@@ -858,6 +909,8 @@ export class TunnelManager implements ITunnelManager {
             await this.startTunnel(tunnel.tunnelid);
             return;
         }
+        // A stopped tunnel keeps no file server: the next start opens a new one.
+        await this.stopShareServer(tunnel);
         tunnel.isStopped = true;
         tunnel.startedAt = prior.startedAt;
         tunnel.stoppedAt = prior.stoppedAt ?? new Date().toISOString();
@@ -901,7 +954,15 @@ export class TunnelManager implements ITunnelManager {
         const currentCreatedAt = existingTunnel.createdAt;
         const currentStartedAt = existingTunnel.startedAt;
         const currentStoppedAt = existingTunnel.stoppedAt;
-        const requestedServe = this.resolveServePath(newConfig);
+        // A shared folder given another forwarding address becomes an ordinary tunnel: no file server of either kind.
+        const dropsShare = !!existingTunnel.share && !forwardsToFreePort(newConfig.forwarding);
+        const requestedConfig = dropsShare ? withoutFileShare(newConfig) : newConfig;
+        if (fileShareOf(requestedConfig) && !hasBasicAuth(requestedConfig)) {
+            this.endForMissingPassword(existingTunnel);
+            throw new Error(MESSAGE_SHARE_NEEDS_PASSWORD);
+        }
+        const requestedServe = this.resolveServePath(requestedConfig);
+        const keptServe = dropsShare ? undefined : currentServe;
         this.beginRebuild(existingTunnel, !isStopped);
 
         try {
@@ -912,14 +973,14 @@ export class TunnelManager implements ITunnelManager {
 
             // Build config for the new configuration
             const mergedBaseConfig = {
-                ...newConfig,
+                ...requestedConfig,
                 configId: configId,
                 tunnelName: newTunnelName !== undefined ? newTunnelName : currentTunnelName,
-                serve: requestedServe !== undefined ? requestedServe : currentServe
+                serve: requestedServe !== undefined ? requestedServe : keptServe
             };
 
             // Build the config with forwarding rules (only for new config)
-            const effectiveServe = requestedServe !== undefined ? requestedServe : currentServe;
+            const effectiveServe = requestedServe !== undefined ? requestedServe : keptServe;
             const effectiveTunnelName = newTunnelName !== undefined ? newTunnelName : currentTunnelName;
 
             // Create the new tunnel with the config
@@ -1882,6 +1943,123 @@ export class TunnelManager implements ITunnelManager {
         const servePath = optional?.serve;
         logger.debug("resolveServePath", { servePath, hasOptional: !!optional, optionalKeys: optional ? Object.keys(optional) : [] });
         return servePath;
+    }
+
+    /** Ends a shared folder whose update leaves it without a password, with that as the reason. */
+    private endForMissingPassword(managed: ManagedTunnel): void {
+        if (!managed.isStopped) {
+            this.stopTunnel(managed.tunnelid);
+        }
+        managed.lastError = {
+            message: MESSAGE_SHARE_NEEDS_PASSWORD, timestamp: new Date().toISOString(), isFatal: true,
+        };
+    }
+
+    private stopShareServer(managed: ManagedTunnel): Promise<void> {
+        const handle = managed.shareServer;
+        if (!handle) {
+            return Promise.resolve();
+        }
+        managed.shareServer = null;
+        return handle.stop();
+    }
+
+    private shareWorkerPath(): string {
+        return path.join(path.dirname(fileURLToPath(import.meta.url)), "workers", "file_serve_worker.cjs");
+    }
+
+    /**
+     * Starts a shared folder's file server in a worker and waits for its port. After that, the worker's `idle` stops
+     * the tunnel, and a worker that ends on its own stops the tunnel with a reason.
+     */
+    private async startShareServer(share: FileShareSettings, tunnelId: string): Promise<ShareServerHandle> {
+        const worker = new Worker(this.shareWorkerPath(), {
+            workerData: { dir: share.folder, forwarding: "localhost:0", upload: share.upload, share: true },
+        });
+        let exited = false;
+        let stopping = false;
+        const exitedPromise = new Promise<void>((resolve) => worker.once("exit", () => {
+            exited = true;
+            resolve();
+        }));
+
+        const port = await new Promise<number>((resolve, reject) => {
+            // The worker's later exit or error belongs to the running server, not to this start.
+            let settled = false;
+            const fail = (error: Error) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                worker.off("message", onMessage);
+                stopping = true;
+                void worker.terminate();
+                reject(error);
+            };
+            const onMessage = (msg: FileServerWorkerMessage) => {
+                if (settled) {
+                    return;
+                }
+                if (msg.type === FileServerMessage.Started && typeof msg.portNum === "number") {
+                    settled = true;
+                    clearTimeout(timer);
+                    worker.off("message", onMessage);
+                    resolve(msg.portNum);
+                } else if (msg.type === FileServerMessage.Error) {
+                    fail(new Error(msg.error));
+                }
+            };
+            const timer = setTimeout(() => fail(new Error(MESSAGE_SHARE_SERVER_NO_START)),
+                SHARE_SERVER_START_TIMEOUT_MILLIS);
+            worker.on("message", onMessage);
+            worker.once("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+            void exitedPromise.then(() => fail(new Error(MESSAGE_SHARE_SERVER_NO_START)));
+        });
+
+        const handle: ShareServerHandle = {
+            port,
+            stop: async () => {
+                stopping = true;
+                if (exited) {
+                    return;
+                }
+                worker.postMessage({ type: FileServerCommand.Stop });
+                let timer: NodeJS.Timeout | undefined;
+                const timedOut = new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, SHARE_SERVER_STOP_TIMEOUT_MILLIS);
+                });
+                await Promise.race([exitedPromise, timedOut]);
+                clearTimeout(timer);
+                if (!exited) {
+                    await worker.terminate();
+                }
+            },
+        };
+        const ownsTunnel = () => this.tunnelsByTunnelId.get(tunnelId)?.shareServer === handle;
+        worker.on("message", (msg: FileServerWorkerMessage) => {
+            if (msg.type === FileServerMessage.Idle && ownsTunnel()) {
+                logger.info("Shared folder idle, stopping its tunnel", { tunnelId });
+                this.stopTunnel(tunnelId);
+            }
+        });
+        worker.on("error", (err) => {
+            logger.warn("Shared folder file server error", { tunnelId, error: errorMessage(err) });
+        });
+        void exitedPromise.then(() => {
+            const managed = this.tunnelsByTunnelId.get(tunnelId);
+            if (stopping || !managed || managed.shareServer !== handle || managed.isStopped) {
+                return;
+            }
+            logger.warn("Shared folder file server ended, stopping its tunnel", { tunnelId });
+            managed.shareServer = null;
+            this.stopTunnel(tunnelId);
+            managed.lastError = {
+                message: MESSAGE_SHARE_SERVER_LOST, timestamp: new Date().toISOString(), isFatal: true,
+            };
+        });
+        logger.info("Shared folder file server listening", { tunnelId, port, upload: share.upload });
+        return handle;
     }
 
     private startStaticFileServer(managed: ManagedTunnel): void {
