@@ -49,6 +49,8 @@ export interface LoginStartRequest {
     arch: string;
     agent_version: string;
     name?: string;
+    /** The Pinggy app's own login, from `/oauth2/device_authorization`. The approval signs it in too. */
+    app_device_code?: string;
 }
 
 export interface DeviceLoginApi {

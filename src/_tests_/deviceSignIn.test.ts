@@ -34,13 +34,15 @@ function answer(queue: Scripted[]): Promise<LoginAnswer> {
     return item instanceof Error ? Promise.reject(item) : Promise.resolve(item);
 }
 
-function fakeDependencies(script: { verifyCode?: Scripted[]; verifyMfa?: Scripted[]; poll?: Scripted[] }) {
+function fakeDependencies(script: {
+    started?: LoginStarted; verifyCode?: Scripted[]; verifyMfa?: Scripted[]; poll?: Scripted[];
+}) {
     const calls = { start: [] as LoginStartRequest[], manage: [] as (string | undefined)[], polls: 0 };
     const written: DeviceIdentity[] = [];
     const api: DeviceLoginApi = {
         start: (request) => {
             calls.start.push(request);
-            return Promise.resolve(STARTED);
+            return Promise.resolve(script.started ?? STARTED);
         },
         verifyCode: () => answer(script.verifyCode ?? []),
         verifyMfa: () => answer(script.verifyMfa ?? []),
@@ -71,6 +73,27 @@ describe('DeviceSignIn', () => {
         expect(fake.calls.start[0]).toMatchObject({ email: EMAIL, client_token: 'pinggy-cli-1', agent_version: '0.9.0' });
         expect(signIn.matchCode).toBe(MATCH_CODE);
         expect(signIn.server).toBe('dashboard.t.pinggy.io');
+    });
+
+    test('the app login rides with start, and appSignIn says whether the approval signs it in', async () => {
+        const fake = fakeDependencies({ started: { ...STARTED, app_sign_in: true } });
+        const signIn = await DeviceSignIn.start({ email: EMAIL, appDeviceCode: 'app-device-code' }, fake.dependencies);
+
+        expect(fake.calls.start[0].app_device_code).toBe('app-device-code');
+        expect(signIn.appSignIn).toBe(true);
+    });
+
+    test('without an app login nothing extra is sent, and a dashboard that does not answer means no', async () => {
+        const fake = fakeDependencies({});
+        const signIn = await DeviceSignIn.start({ email: EMAIL }, fake.dependencies);
+
+        expect(fake.calls.start[0]).not.toHaveProperty('app_device_code');
+        expect(signIn.appSignIn).toBe(false);
+
+        const refused = fakeDependencies({ started: { ...STARTED, app_sign_in: false } });
+        const notLinked = await DeviceSignIn.start({ email: EMAIL, appDeviceCode: 'app-device-code' },
+            refused.dependencies);
+        expect(notLinked.appSignIn).toBe(false);
     });
 
     test('an empty email stops before the dashboard', async () => {
