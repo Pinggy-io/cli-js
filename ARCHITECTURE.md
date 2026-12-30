@@ -438,10 +438,14 @@ src/
 │   ├── printer.ts                CLIPrinter singleton
 │   ├── getFreePort.ts            Free local port for web debugger
 │   ├── FileServer.ts             Static file serving
+│   ├── fileShareConfig.ts        Reads a shared folder's config (file_share)
+│   ├── shareFileServer.ts        A shared folder's file server: JSON list, zip, upload
+│   ├── shareUploads.ts           A shared folder's all-or-nothing upload batches
 │   └── htmlTemplates.ts          Built-in error pages
 │
 └── workers/
-    └── file_serve_worker.ts      Worker thread for --serve
+    ├── file_serve_worker.ts      Worker thread for --serve, and for a shared folder
+    └── fileShareWorker.ts        A shared folder's run inside that worker
 ```
 
 ## 11. Key types
@@ -717,6 +721,22 @@ Every call goes through an `IPCClient` with origin `device`. With no daemon, a s
 - `memory_used_bytes` is `totalmem - freemem`. On macOS that counts file cache as used.
 
 The dashboard answers an unreadable payload with `invalid_payload` on the `device` channel. The agent ignores every non-`system` frame, so that answer is logged at debug and changes nothing.
+
+### Shared folders (`file_share`)
+
+The dashboard's MCP tool `file_share` opens a device folder on a new tunnel for an AI app, which lists, downloads and uploads with curl through the tunnel URL. The tunnel's password guards it. It arrives as a plain `start {source: "dashboard", config}`. The config carries 1 `http` rule to `localhost:0`, 1 `basicAuth` entry, and `optional` `{"serve": <folder>, "serveUpload": <bool>, "serveShare": true}`. `fileShareOf()` in `src/utils/fileShareConfig.ts` reads it: `serveShare: true`, a `serve` path, and a 1st rule to port 0 on `localhost`, `127.0.0.1` or `::1`. Only such a config gets the share file server. Every other `serve`, from `pinggy --serve` or the desktop app, keeps `FileServer.ts`, its start order and its warnings, unchanged. The agent advertises `file_share` in `hello`, always.
+
+**The agent refuses first.** On a start, a restart and an update whose config is a shared folder, `handleTunnelAction()` answers `file_access_off` while `device.json` says no to file access, `path_not_found` when nothing is at the folder's path, and `not_a_directory` when it is a file. These are the file channel's codes. A restart or a start by `tunnel_id` reads the config from `GET /tunnels` first. A list that fails lets the action go on.
+
+**The file server starts before the tunnel.** The SDK takes the forwarding when the instance is created, so `_createTunnelWithProcessedConfig()` starts the worker, waits up to 10 s for `started` and its port, and creates the instance with the 1st rule sent to `localhost:<port>`. `tunnelConfig` keeps `localhost:0`, and `getTunnelConfig()` reports it, so every start, restart and update gets a free port again, and an update that sends the listed config back keeps the folder. The worker listens on `127.0.0.1` port 0, then on `::1` at the same port (IPv4 only on a machine with no IPv6), and tries a new port when `::1` holds it. A config with no `basicAuth` throws "A shared folder needs a password." before any worker starts.
+
+**Stop, restart and update.** A stop posts `stop` to the worker, which closes its listeners and every connection, deletes unfinished batches, and posts `stopped`. The daemon ends a worker that sends nothing within 5 s. A restart or an update stops the file server with the instance, so a transfer in progress fails. An update whose 1st rule goes anywhere other than port 0 makes it an ordinary tunnel: `withoutFileShare()` drops the 3 keys, and no file server of either kind starts. An update that leaves a shared folder with no password stops the tunnel, with the message in `lastError`. An update of a stopped tunnel stops the file server its rebuild opened.
+
+**The worker** (`fileShareWorker.ts`, inside `file_serve_worker.cjs`, so tsup still builds 1 worker) gets `{dir, forwarding, upload, share: true}`. After 30 minutes with no request and none running it posts `idle`, and the daemon stops the tunnel. A worker that ends on its own stops the tunnel with "The shared folder's file server stopped."
+
+**Requests** (`shareFileServer.ts`). `GET` of a folder answers JSON `{path, entries}`. There is no `301` for a missing `/`, since curl follows no redirect without `-L`. Each entry has `name`, `type` (`file` or `directory`), `size_bytes` for a file, `modified_at`, and `url`, ready encoded. `GET` of a file streams it with `Content-Length`. `HEAD` answers the same headers. `GET <dir>/?zip` streams a stored zip from `ZipWriter`, whose `totalBytes` gives the exact `Content-Length` before a byte is read. Links, unreadable files and hidden upload folders are left out of the zip. Every path resolves with `realpath` and must stay inside the folder's real path: a `..%2f` path, a link pointing out, and a `.pinggy-upload-*` folder answer `404`, and the list leaves them out. Node's 5-minute `requestTimeout` is off, since a large upload or zip runs for hours. Errors are `{"error":{"code","message"}}`. Nothing logs a path inside the folder.
+
+**Uploads** (`shareUploads.ts`, only with `serveUpload: true`, else `403 upload_off`) go in 1 batch: `POST <dir>/?start` with `{files: [{path, size}], folders}`, 1 `PUT <dir>/?batch=<id>&path=<path>` per file, then `POST <dir>/?batch=<id>&finish`. `start` answers `507 no_space` when the total exceeds the free space less what open batches set aside, skips and lists names the disk cannot store, and creates `.pinggy-upload-<id>/` in the target. A `PUT` must name an announced path not sent yet (`409 path_not_expected`), with a `Content-Length` (`411`) equal to the announced size (`409 size_changed`). `path` is percent-decoded only, so an unencoded `+` stays a `+`. `finish` needs every file (`409 batch_incomplete`) and runs 1 at a time. It moves each top-level item into the target, a file by hard link so a taken name is never replaced, under a free name such as `trip (1)` or `report (1).pdf`. A dropped connection during a file, 5 minutes with no `PUT`, or the server closing deletes the whole hidden folder.
 
 ### Terminal (open, close, shells that outlive the socket, output, input, screen)
 

@@ -1,3 +1,4 @@
+import fs from "fs";
 import { logger } from "../../logger.js";
 import { listSavedConfigs, SavedTunnelConfig, upsertConfig, validateNameStrict } from "../../cli/configStore.js";
 import {
@@ -10,6 +11,10 @@ import { ErrorCode, isErrorResponse } from "../../types.js";
 import { Envelope, OP_RESTART, OP_START, OP_STOP, OP_UPDATE, response } from "../envelope.js";
 import { TunnelAction, TunnelActionAnswer, TunnelActionSchema } from "../device_schema.js";
 import { sanitizeErrorMessage } from "./tunnelList.js";
+import { fileAccessAllowed } from "../fileAccess.js";
+import { ERROR_FILE_ACCESS_OFF, ERROR_NOT_A_DIRECTORY, ERROR_PATH_NOT_FOUND } from "../files/file_schema.js";
+import { FILE_ACCESS_OFF_MESSAGE } from "../files/fileHandler.js";
+import { fileShareOf } from "../../utils/fileShareConfig.js";
 
 /**
  * `tunnel/start`, `tunnel/stop` and `tunnel/restart` from the dashboard's device page, and
@@ -40,6 +45,10 @@ import { sanitizeErrorMessage } from "./tunnelList.js";
  *
  * **The dashboard config holds a token.** It goes to the daemon and nowhere else: no log line in
  * this file carries a config or a payload, only the op and the ids.
+ *
+ * **A shared folder** (`fileShareConfig.ts`) is refused before the daemon is asked, on a start, a restart and an
+ * update: `file_access_off` while file access is off, `path_not_found` when nothing is at the folder's path, and
+ * `not_a_directory` when it is a file.
  */
 
 export const ERROR_INVALID_PAYLOAD = "invalid_payload";
@@ -51,6 +60,22 @@ export const ERROR_TUNNEL_ACTION_FAILED = "tunnel_action_failed";
 
 /** What a start answers before the daemon reports a state of its own. */
 const STATE_STARTING = "starting";
+
+const MESSAGE_SHARE_PATH_NOT_FOUND = "Nothing is at the folder's path on the device.";
+const MESSAGE_SHARE_NOT_A_DIRECTORY = "The path is a file, not a folder.";
+const MESSAGE_SHARE_UNREADABLE = "The folder could not be read on the device.";
+const MISSING_PATH_CODES = ["ENOENT", "ENOTDIR", "ELOOP"];
+
+/** What a shared folder's start checks on this machine. */
+export interface FileShareCheckDependencies {
+    fileAccessAllowed(): boolean;
+    stat(target: string): Promise<fs.Stats>;
+}
+
+export const machineFileShareChecks: FileShareCheckDependencies = {
+    fileAccessAllowed,
+    stat: (target) => fs.promises.stat(target),
+};
 
 /** The daemon calls this file makes. A subset of IPCClient, so a test needs no daemon. */
 export type TunnelDaemonClient = Pick<IPCClient,
@@ -68,6 +93,8 @@ export interface TunnelActionDependencies {
     readSavedConfigs(): SavedTunnelConfig[];
     /** Writes a saved config under its `configId`, moving its file when the name changed. */
     writeSavedConfig(saved: SavedTunnelConfig): void;
+    /** Defaults to {@link machineFileShareChecks}. */
+    fileShareChecks?: FileShareCheckDependencies;
 }
 
 /** The real machine. Every call carries the `device` origin, so the daemon's logs say who asked. */
@@ -116,6 +143,44 @@ function actionFailed(message: unknown): ActionResult {
 }
 
 const NO_DAEMON = failure(ERROR_TUNNEL_NOT_FOUND, "No tunnel daemon is running on this machine.");
+
+/** The refusal for a shared folder this machine cannot open, or null. Any other config passes. */
+async function fileShareRefusal(config: unknown, dependencies: TunnelActionDependencies): Promise<ActionResult | null> {
+    const share = typeof config === "object" && config !== null ? fileShareOf(config) : null;
+    if (!share) {
+        return null;
+    }
+    const checks = dependencies.fileShareChecks ?? machineFileShareChecks;
+    if (!checks.fileAccessAllowed()) {
+        return failure(ERROR_FILE_ACCESS_OFF, FILE_ACCESS_OFF_MESSAGE);
+    }
+    let stats: fs.Stats;
+    try {
+        stats = await checks.stat(share.folder);
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code ?? "";
+        return MISSING_PATH_CODES.includes(code)
+            ? failure(ERROR_PATH_NOT_FOUND, MESSAGE_SHARE_PATH_NOT_FOUND)
+            : actionFailed(MESSAGE_SHARE_UNREADABLE);
+    }
+    return stats.isDirectory() ? null : failure(ERROR_NOT_A_DIRECTORY, MESSAGE_SHARE_NOT_A_DIRECTORY);
+}
+
+/**
+ * The config the daemon runs under `tunnelId`, from its list, or null. A list that fails lets the action go on: the
+ * daemon's own start of a shared folder refuses a missing folder too.
+ */
+async function listedConfig(client: TunnelDaemonClient, tunnelId: string): Promise<unknown> {
+    try {
+        const listed = await client.listTunnels();
+        if (!Array.isArray(listed)) {
+            return null;
+        }
+        return listed.find((candidate) => candidate.tunnelid === tunnelId)?.tunnelconfig ?? null;
+    } catch {
+        return null;
+    }
+}
 
 /**
  * The daemon's answer, as the dashboard reads it. `TUNNEL_WITH_ID_OR_CONFIG_ID_NOT_FOUND` is the
@@ -197,6 +262,12 @@ async function perform(op: string, action: TunnelAction, dependencies: TunnelAct
         if (!client) {
             return NO_DAEMON;
         }
+        if (op !== OP_STOP) {
+            const refusal = await fileShareRefusal(await listedConfig(client, target.tunnelId), dependencies);
+            if (refusal) {
+                return refusal;
+            }
+        }
         const answer = op === OP_STOP
             ? await client.stopTunnel(target.tunnelId)
             // The daemon keeps a stopped tunnel, and restart starts it again under the same id.
@@ -223,6 +294,11 @@ async function perform(op: string, action: TunnelAction, dependencies: TunnelAct
             return failure(ERROR_INVALID_PAYLOAD, "The dashboard config could not be read.");
         }
         config = parsed.data;
+    }
+
+    const refusal = await fileShareRefusal(config, dependencies);
+    if (refusal) {
+        return refusal;
     }
 
     if (op === OP_UPDATE) {

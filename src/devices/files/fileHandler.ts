@@ -98,7 +98,7 @@ const NULL_PAYLOAD_BYTES = Buffer.byteLength("null", "utf8");
 
 const OUTCOME_ANSWERED = "answered";
 
-const FILE_ACCESS_OFF_MESSAGE = "File access is off on this device. To allow it, run on the device: "
+export const FILE_ACCESS_OFF_MESSAGE = "File access is off on this device. To allow it, run on the device: "
     + "pinggy device connect --files on";
 
 const OUTCOME_DONE = "done";

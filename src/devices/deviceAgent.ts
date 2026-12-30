@@ -99,8 +99,9 @@ const PONG_GRACE_INTERVALS = 2;
  * `file/mkdir`, `file/copy` and `file/move`. It needs nothing beyond Node's own `fs`, so every agent that
  * knows it advertises it.
  */
+/** `file_share`: a `tunnel/start` may open a shared folder (`fileShareConfig.ts`). */
 const BASE_CAPABILITIES = ["tunnel", "stats", "tunnel_control", "tunnel_update", "saved_config_update",
-    "file_manager"];
+    "file_manager", "file_share"];
 const CAPABILITY_TERMINAL = "terminal";
 const CAPABILITY_TERMINAL_SNAPSHOT = "terminal_snapshot";
 const CAPABILITY_TERMINAL_RESYNC = "terminal_resync";
